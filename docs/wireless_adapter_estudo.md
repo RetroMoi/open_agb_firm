@@ -141,16 +141,16 @@ sem cabo).
 |   - transporte: UDP/IP (Wi-Fi) ou IR ou bridge PC             |
 |   - roteamento/peer table dos pacotes RFU1                    |
 +-------------------------------▲-------------------------------+
-                                | AXI RAM ring buffers + PXI IRQ
+                                | PXI (ARM11 -> ARM9): instalar vetor SWI (a7_vector)
 +-------------------------------▼-------------------------------+
-| ARM9:                                                         |
-|   - relay EWRAM (estado do shim) <-> AXI RAM (transporte)     |
-|   - tick de frames (~60 Hz) para rfu_frame_update()           |
-|   - cache maintenance / MPU uncached para mailbox             |
-|   - roda com GBA mode ativo (continua em modo 3DS)            |
-+-------------------------------▲-------------------------------+
-                                | mailbox em EWRAM topo (RAM compartilhada)
-+-------------------------------▼-------------------------------+
+| ARM9 (minimo): escreve a7_vector via PXI.                     |
+|   NAO acessa WRAM do GBA em modo GBA (leituras=0; confirmado  |
+|   em hardware; so save via gba_save_map).                     |
++---------------------------------------------------------------+
+                                ^
+                                | canal KEYCNT/padcnt + pad override (linkChannel)
+                                v
++---------------------------------------------------------------+
 | ARM7 (GBA):                                                   |
 |   - vetor SWI -> handler de trap                              |
 |   - emulação dos registradores SIO (SIOCNT/RCNT/SIODATA32)    |
@@ -172,17 +172,19 @@ Recomendação: **modelo RFU no ARM7** (dentro do shim), não no ARM11:
   - `rfu_transfer(sent)` no start bit;
   - emulação dos bits de ack SI/SO;
   - `rfu_update(cycles)` chamado nos traps de SIO + tick de frame;
-  - substituir callbacks `netpacket_send/poll_receive` por filas no mailbox
-    EWRAM (ARM9 relay);
+  - substituir callbacks `netpacket_send/poll_receive` por filas trocadas com o
+    ARM11 pelo canal KEYCNT/pad (`linkChannel`, ver 4.3);
   - simplificar filas (`RFU_PKT_QUEUE_SIZE`, `MAX_RFU_PEERS`) para caber em
     ~2–4 KiB de estado.
 - O código (handler + modelo) é compilado com `-mcpu=arm7tdmi -mthumb
-  -fPIC`/posição fixa e embutido no FIRM como blob; o ARM9/ARM11 copia para a
-  cave na ROM/GBA WRAM no boot.
+  -fPIC`/posição fixa e embutido no FIRM como blob; o ARM11 grava o blob na
+  cave da ROM (FCRAM) antes do boot; o estado mutável em WRAM é inicializado
+  pelo próprio shim (lazy init na primeira trap).
 
-Alternativa (menos latência local, mais complexa): rodar o modelo no ARM9 e deixar
-só o trap no ARM7; exigiria round-trip ARM7↔ARM9 por palavra SPI. O modelo no
-ARM7 é mais simples e desacoplado.
+Alternativa de rodar o modelo no ARM9 e deixar só o trap no ARM7 foi descartada:
+além do round-trip por palavra SPI, o ARM9 não consegue ler/escrever a WRAM do
+GBA em modo GBA (teste em hardware: lê 0 em 0x080FF000/0x080BFC00 e não lê nem
+escrita própria; só o save funciona com `gba_save_map`).
 
 ### 4.2 Transporte (ARM11)
 
@@ -208,10 +210,15 @@ A branch `wireless-link-channel` do fork `RetroMoi/open_agb_firm` (commit
 overrides de tecla (`pad_val`/`pad_sel`), com frames CRC16, hello/ack, retries e
 testes (`gba/linktest`, `tools/link_test` com libmgba), controlado por
 `linkChannel=true` (core 1; desliga colorProfile). Ele não foi testado em
-hardware ainda e, durante os frames, sobrescreve o KEYINPUT do jogo. Pode ser
-reutilizado para comandos/eventos RFU ou como base para os testes de hardware,
-mas o caminho ARM7→ARM9 (EWRAM) segue preferível para o tráfego de baixa latência
-do shim SIO. Nossa branch de trabalho `wireless-adapter` parte dele.
+hardware ainda e, durante os frames, sobrescreve o KEYINPUT do jogo.
+
+**Decisão (após teste de hardware do probe 2b):** este canal é o transporte
+GBA↔ARM11 adotado. A ideia anterior de ponte ARM7→ARM9 via janelas EWRAM do AHB
+foi descartada porque o ARM9 lê zeros e não mantém escritas nessas janelas em
+modo GBA (rodada 3 do probe: `armed=1`, `hb` crescendo, mas `magic=0`,
+`iwram=0` e `hb40=0` mesmo para escrita própria do ARM9). O ARM9 fica só com o
+papel de instalar o vetor SWI via `a7_vector` (comando PXI vindo do ARM11).
+Nossa branch de trabalho `wireless-adapter` parte da `wireless-link-channel`.
 
 ## 5. Plano de implementação (marcos)
 
@@ -220,16 +227,20 @@ do shim SIO. Nossa branch de trabalho `wireless-adapter` parte dele.
    validar com ROMs de teste sintéticas e depois com ROMs homebrew/decomp
    (ex.: compilar `afska/gba-link-connection` exemplos / pret decomp com
    devkitARM). Métrica: quantos sites, falsos positivos, cobertura.
-2. **Probe de hardware**: ROM de teste GBA para confirmar (a) SIO real completa
-   transferência sem parceiro e gera IF7/busy; (b) overlay persistente + vetor
-   SWI reescrito em runtime funciona no 3DS; (c) leitura/escrita de EWRAM pelo
-   ARM9 com GBA rodando e coerência de cache.
+2. **Probe de hardware**: (a) SIO real completa transferência sem parceiro e
+   gera IF7/busy — **confirmado** (`sio_probe`); (b) overlay persistente +
+   BIOS SWIs funcionam — **confirmado** (`swi_probe` bios1); (c) ARM9 acessar
+   EWRAM do GBA em modo GBA — **refutado** (ARM9 lê zeros e não mantém escritas
+   próprias; só save via `gba_save_map`). Validar agora o canal KEYCNT
+   (`linkChannel`) em hardware com `gba/linktest`.
 3. **Shim ARM7 mínimo**: handler SWI (fast path BIOS + trap SIO), emulação de
-   SIOCNT/RCNT/SIODATA32, SIO dummy real, instalado pelo ARM9/ARM11 no boot +
-   cave na FCRAM. Testar com ROM de teste que usa `LinkRawWireless` (login +
-   Hello + Setup + Broadcast + SystemStatus sem peers).
+   SIOCNT/RCNT/SIODATA32, SIO dummy real, cave na FCRAM (gravada pelo ARM11) e
+   vetor SWI instalado pelo ARM9 via `a7_vector` (PXI). Testar com ROM de teste
+   que usa `LinkRawWireless` (login + Hello + Setup + Broadcast + SystemStatus
+   sem peers).
 4. **Porte do modelo RFU** (`gpsp rfu.c`/`serial.c`) para o shim, com filas
-   TX/RX no mailbox EWRAM; ARM9 relay + tick de frame; ARM11 UI/config.
+   TX/RX trocadas com o ARM11 pelo canal KEYCNT (`linkChannel`); ARM11
+   UI/config/rede.
 5. **Transporte dev (PC/UDP)** e harness peer; testar dois clientes (ex.: Pokémon
    Emerald/FRLG: Union Room/recursos wireless, troca/batalha direta).
 6. **Transporte local (IR)** entre dois 3DS; depois Wi-Fi.

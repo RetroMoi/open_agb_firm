@@ -365,6 +365,36 @@ lógica de rede.
       Diagnóstico: armed=0 → PROBE_ARM não chega/arma; armed=1 e hb cresce mas
       magic/iwram=0 → janelas não mapeadas nesses endereços (ou MPU/cache não
       aplicou); magic=3142504D mas ack não acompanha → problema na volta.
+    - **Rodada 3 (com `PROBE Q` na tela de baixo) — CONCLUSÃO do mistério**:
+      `PROBE Q f=2849 / armed=1 cnt=0 hb=396992338 / magic=00000000 seq=0 ack=0 /
+      hb40=00000000 iwram=00000000`.
+      - `armed=1` e `hb` enorme → ARM9 armado e loop rodando.
+      - `cnt=0`, `magic=0`, `iwram=0` e **`hb40=0` (o ARM9 não lê nem o
+        heartbeat que ele mesmo escreve em 0x080FF800!)** → em modo GBA o ARM9
+        não acessa as janelas de EWRAM/IWRAM/VRAM do GBA no AHB: leituras
+        retornam 0 e escritas são ignoradas. Isso confirma a nota do GBATEK
+        ("ARM9 only sees 00h's"); só o save funciona via `gba_save_map =
+        LGY9_SAVE_MAP_9`.
+      - **Consequência**: descartar a ponte ARM9↔EWRAM. Usar o canal
+        **GBA(ARM7)↔ARM11 já existente no fork** (`linkChannel`, KEYCNT/padcnt +
+        pad_val/pad_sel, core 1, `include/link_proto.h`, `gba/linktest`). O
+        ARM9 continua útil só para escrever `a7_vector` via PXI (vetor SWI).
+    - **Limpeza/estado após a rodada 3**: hooks de probe no ARM9/ARM11 removidos
+      para o teste do linkChannel; overlay persistente mantido no libn3ds
+      (commit `19ccccc`) e espelhado no superprojeto (commit `1984eb9`).
+      Firmware limpo compilado em 11:06: `open_agb_firm.firm` (124928 bytes,
+      11:06) = fork `wireless-link-channel` + overlay persistente. `gba/linktest`
+      compilado: `C:\Users\santa\open_agb_firm\gba\linktest\linktest.gba`
+      (57924 bytes, 11:06).
+    - **Próximo teste**: copiar `open_agb_firm.firm` + `linktest.gba` para o SD,
+      colocar `linkChannel=true` em `[advanced]` do
+      `/3ds/open_agb_firm/config.ini`, rodar `linktest.gba` e reportar a tela
+      (deve mostrar "Connected. Protocol v1" e 3 testes ok/bad/B/s/max us +
+      retry/skew/ghost + A11 crc/tmo/abr/gl). Depois: instalar hook SWI por PXI
+      direto (ARM11→ARM9, sem mailbox) e retomar o probe de SWI; depois o shim
+      RFU usa o canal KEYCNT para tráfego assíncrono com o ARM11.
+      - Obs.: o `swi_probe.gba` atual depende do mailbox antigo (não funciona
+        mais com o firmware limpo); será adaptado para o hook via PXI.
     - Obs.: `open_agb_firm.firm` experimental deve ser substituído no SD com
       backup do original; save do probe em `/3ds/open_agb_firm/saves/swi_probe.sav`
       (game code SIOS, SRAM 256k). Para pegar o `.sav`: após `DONE`, foto da tela
@@ -376,12 +406,13 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Próximo passo prático (aguardando usuário): rodar no 3DS o build de 10:58
-(`open_agb_firm.firm` 125440 bytes + `swi_probe.gba` 57596 bytes), tirar foto da
-tela de baixo com as linhas `PROBE Q ...` antes de pressionar POWER e enviar o
-`swi_probe.sav` (ou saída do `read_swi_sav.py`). Com `armed/cnt/hb/magic/iwram`
-em mãos, decidir se o problema é o PROBE_ARM, o mapeamento das janelas GBA no
-ARM9, a MPU/cache ou a volta da resposta.
+Próximo passo prático (aguardando usuário): copiar o firmware limpo de 11:06
+(`open_agb_firm.firm` 124928 bytes) e `gba/linktest/linktest.gba` (57924 bytes)
+para o SD; ajustar `linkChannel=true` em `[advanced]` do config.ini; rodar
+`linktest.gba` no open_agb_firm e reportar/enviar foto da tela do GBA (conexão +
+resultados dos 3 testes). Em seguida: instalar SWI hook via PXI direto
+(ARM11→ARM9) e adaptar o swi_probe; depois seguir para o shim RFU usando o canal
+KEYCNT como transporte ARM7↔ARM11.
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)
 
