@@ -41,6 +41,8 @@
 #include "ipc_handler.h"
 #include "kernel.h"
 #include "kevent.h"
+#include "shim_blob.h"
+#include "shim_config.h"
 
 
 static KHandle g_frameReadyEvent = 0;
@@ -87,6 +89,66 @@ static u32 findSwiHookHandler(const u32 *const rom, const u32 size)
 	{
 		if(rom[i] == 0x4C46414Fu && rom[i + 1u] == 0x31485753u)
 			return rom[i + 2u];
+	}
+	return 0;
+}
+
+// Probe 4 (shim RFU): se o ROM tiver o descritor "OAFLRFU1" + tabela de sites
+// pre-gerada, copia o shim e a tabela para a cave na FCRAM, patcheia as
+// instrucoes de acesso SIO para SWI e retorna o endereco do handler.
+static u32 setupRfuShim(const u32 *const rom, const u32 size)
+{
+	const u32 words = size / 4u;
+	for(u32 i = 0; i + 4u < words; i++)
+	{
+		if(rom[i] != 0x4C46414Fu || rom[i + 1u] != 0x31554652u) continue;
+
+		const u32 tableAddr  = rom[i + 2u];
+		const u32 countThumb = rom[i + 3u];
+		const u32 countArm   = rom[i + 4u];
+		const u32 romOff     = tableAddr - 0x08000000u;
+		if(tableAddr < 0x08000000u || romOff >= size ||
+		   romOff + sizeof(ShimSiteTable) > size ||
+		   countThumb > SHIM_MAX_SITES || countArm > SHIM_MAX_SITES)
+			return 0;
+
+		const ShimSiteTable *const srcTable =
+			(const ShimSiteTable*)(uintptr_t)(LGY_ROM_LOC + romOff);
+		if(srcTable->magic != SHIM_SITE_TABLE_MAGIC || srcTable->version != 1u)
+			return 0;
+		if(SHIM_BLOB_SIZE > SHIM_BLOB_MAX || g_shimBlob[0] != 0x4Fu ||
+		   g_shimBlob[1] != 0x41u || g_shimBlob[2] != 0x46u || g_shimBlob[3] != 0x53u)
+			return 0;
+
+		memcpy((void*)SHIM_CAVE_BASE, g_shimBlob, SHIM_BLOB_SIZE);
+		memcpy((void*)SHIM_SITE_TABLE_BASE, srcTable, sizeof(ShimSiteTable));
+
+		for(u32 s = 0; s < SHIM_MAX_SITES; s++)
+		{
+			if(s < countThumb)
+			{
+				const u32 addr = srcTable->thumb[s].addr;
+				if(addr >= 0x08000000u && addr + 2u <= 0x08000000u + size)
+				{
+					volatile u16 *const p = (volatile u16*)(uintptr_t)(LGY_ROM_LOC + (addr - 0x08000000u));
+					*p = (u16)(0xDF00u | (SHIM_SWI_BASE + s));
+				}
+			}
+			if(s < countArm)
+			{
+				const u32 addr = srcTable->arm[s].addr;
+				if(addr >= 0x08000000u && addr + 4u <= 0x08000000u + size)
+				{
+					volatile u32 *const p = (volatile u32*)(uintptr_t)(LGY_ROM_LOC + (addr - 0x08000000u));
+					*p = (srcTable->arm[s].origInstr & 0xF0000000u) |
+					     0x0F000000u | ((SHIM_SWI_BASE + s) << 16);
+				}
+			}
+		}
+
+		const ShimHeader *const hdr = (const ShimHeader*)SHIM_CAVE_BASE;
+		if(hdr->magic != SHIM_MAGIC || hdr->version != SHIM_VERSION) return 0;
+		return hdr->handlerAddr;
 	}
 	return 0;
 }
@@ -317,10 +379,6 @@ Result oafInitAndRun(void)
 			res = loadGbaRom(filePath, &romSize);
 			if(res != RES_OK) break;
 
-			// Probe 3: se o ROM contiver o descritor OAFLSWH1 (swi_probe),
-			// guarda o endereco do handler para instalar o hook SWI via PXI.
-			const u32 swiHookAddr = findSwiHookHandler((const u32*)LGY_ROM_LOC, romSize);
-
 			// Load the per-game config.
 			rom2GameCfgPath(filePath);
 			res = parseOafConfig(filePath, &g_oafConfig, false);
@@ -338,6 +396,12 @@ Result oafInitAndRun(void)
 
 			patchRom(romFilePath, &romSize);
 			free(romFilePath);
+
+			// Probe 4: shim RFU (descritor OAFLRFU1 + tabela de sites) ou probe 3
+			// (descritor OAFLSWH1). Instala o hook SWI via PXI apos o switchMode.
+			u32 swiHookAddr = setupRfuShim((const u32*)LGY_ROM_LOC, romSize);
+			if(swiHookAddr == 0u)
+				swiHookAddr = findSwiHookHandler((const u32*)LGY_ROM_LOC, romSize);
 
 			// Set audio output and volume.
 			CODEC_setAudioOutput(g_oafConfig.audioOut);

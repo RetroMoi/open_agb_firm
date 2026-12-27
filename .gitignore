@@ -13,5 +13,12 @@
 /tools/probe/sio_probe/sio_probe.*
 /tools/probe/swi_probe/build/
 /tools/probe/swi_probe/swi_probe.*
+/tools/probe/rfu_probe/build/
+/tools/probe/rfu_probe/rfu_probe.*
+/shim/build/
+/shim/shim.bin
+/shim/shim.elf
+/shim/shim_blob.h
+/shim/shim.map
 /tools/probe/__pycache__/
 /tools/sio_trap/__pycache__/

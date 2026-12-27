@@ -1,0 +1,22 @@
+/*
+ *   This file is part of open_agb_firm
+ *   Copyright (C) 2026 open_agb_firm contributors
+ *
+ *   Virtual SIO (serial) register model + SWI trap site instruction emulation.
+ */
+
+#pragma once
+
+#include <stdint.h>
+
+// Emulates one trapped original instruction.
+//   imm:   SWI 8-bit trap number (0x80..0xFF); index = imm & 0x7F.
+//   frame: saved caller registers r0..r12 (frame[13] = caller LR, ignored).
+//   spsr:  caller CPSR saved by the SWI exception (bit 5 = Thumb).
+void shim_sio_site(uint32_t imm, uint32_t *frame, uint32_t spsr);
+
+// Raw shadow accessors used by rfu_model.c (no side effects).
+uint16_t shim_sio_hw_get_siocnt(void);
+void     shim_sio_hw_set_siocnt(uint16_t val);
+void     shim_sio_hw_set_siodata32(uint32_t val);
+uint32_t shim_get_ticks(void);

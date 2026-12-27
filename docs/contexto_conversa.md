@@ -459,6 +459,78 @@ lógica de rede.
         hardware** (hook via PXI + forward BIOS Thumb/ARM + custom 0x80/0x81
         Thumb/ARM + SRAM). Próximo: **Marco 3 — shim RFU no ARM7** (usar o
         trap SWI + canal KEYCNT `linkChannel` como transporte com o ARM11).
+    - **Marco 3a — shim RFU v1 implementado (2026-12-27, aguardando teste em
+      hardware)**: nova pasta `shim/` com blob ARM7 fixo em `0x09F00000`
+      (8.580 bytes, `.text` apenas, sem `.data`/`.bss`; handler SWI em
+      `0x09F00020`):
+      - `shim/source/shim_entry.s`: entrada SWI ARM (`imm<0x80` → salta para
+        `0x140` preservando tudo; `imm>=0x80` → salva r0-r12 e chama
+        `shimTrapC(imm, frame, spsr)`; retorna `movs pc, lr`).
+      - `shim/source/sio_model.c`: shadow de SIODATA32/SIOCNT/SIODATA8/RCNT,
+        `write_siocnt`/`write_rcnt` estilo gpSP (`serial.c`), transferência
+        master chama `rfu_transfer()` e completa imediatamente (limpa bit7,
+        seta SI bit2; sem IRQ7/IF7 real por enquanto), emulador de instruções
+        trapadas Thumb+ARM (LDR/STR/LDRH/STRH/LDRB/STRB/LDRSB/LDRSH, imediato
+        e registrador, writeback pré/pós, SWP/SWPB), tempo por `VCOUNT`
+        (linhas × 1232 ciclos → `rfu_update`; wrap = frame →
+        `rfu_frame_update`), WAITEVENT/WAITRESP entregue por polling (modo
+        slave + start bit → `rfu_update` escreve SIODATA32 e limpa bit7).
+      - `shim/source/rfu_model.c`: porte do `rfu.c` do gpSP (login, comandos
+        0x10..0x3d, filas host/cliente de 16 pacotes, broadcasts, eventos
+        Wait, `rfu_net_receive`); estado inteiro em EWRAM
+        (`SioState` em `0x0203E000`, `RfuState` em `0x0203E100`, total
+        ~5,2 KiB de 8 KiB), init preguiçoso por magic `"SHIM"`; rede via
+        `rfu_net_send()`/`rfu_net_poll()` (stubs fracos por ora).
+      - `shim/source/shim_libc.c` (memset/memcpy/memmove/memcmp),
+        `shim/shim.ld` (cave `0x09F00000` len 0x8000), `shim/Makefile`
+        (`make` gera `shim.bin` + `shim_blob.h`, falha se houver `.data/.bss`),
+        `shim/tools/embed.py`.
+      - **Testes host** (`shim/test/test_host.c`, `run_host_test.sh`): mmap em
+        `0x0203E000`/`0x09F08000`, sites sintéticos Thumb/ARM com encodings
+        reais; testa registradores, login (10 passos), HELLO, comandos
+        (SYSVER/SYSSTAT/SYSCFG/HOST_START/BCST_DATA/LINKPWR/HOST_ACCEPT/
+        HOST_STOP+erro), Wait host (0x99660128/0F0F/80000000), Wait
+        desconectado (0x99660129/0F/80000000), CONNECT/BCRD_FETCH com peer
+        fake, timeouts de cliente, broadcast (RFU1 36 bytes) e CONNECT_REQ→
+        CONNECT_ACK no hook de rede: **todos passando**.
+      - **Firmware**: `source/arm11/open_agb_firm.c` ganhou
+        `setupRfuShim(rom, size)`: procura descritor `"OAFL"(0x4C46414F)
+        "RFU1"(0x31554652) tableAddr countThumb countArm`; valida
+        `ShimSiteTable` (`SITE`, v1), copia `g_shimBlob` para
+        `0x09F00000` e a tabela para `0x09F08000`, patcheia sites (Thumb
+        `0xDF00|(0x80+i)`, ARM `(orig&0xF0000000)|0x0F000000|((0x80+i)<<16)`
+        preservando cond) e devolve `handlerAddr` (0x09F00020) para o
+        `IPC_CMD9_SET_GBA_SWI_HOOK` (fallback `OAFLSWH1` do probe 3 mantido).
+        `arm11/Makefile` inclui `../shim/include ../shim` e roda
+        `make -C shim all` para gerar `shim_blob.h` antes de compilar.
+        Firmware compilado: `open_agb_firm.firm` **133.120 bytes (12:19)**.
+      - **Probe 4** (`tools/probe/rfu_probe/`): `main.c` (driver
+        LinkSPI/LinkRawWireless-like com acessos SIO reais, guardas por
+        contagem), `arm_helpers.s` (ldr/str/ldrh ARM em SIODATA32/SIOCNT),
+        `append_sites.py` (roda `scan_sio.py` → 64 sites Thumb + 3 ARM,
+        anexa `ShimSiteTable` + descritor `OAFLRFU1`; descritor em
+        `0xED2C`, tabela em `0x0800E51C`), `build_wsl.sh`; ROM final
+        `rfu_probe.gba` **60.736 bytes (12:17)**. Testa login, SYSVER,
+        SYSSTAT idle/host, SYSCFG, HOST_START, HOST_ACCEPT, acessos ARM,
+        Wait host (evento 0x99660128), HOST_STOP+erro (0x996601EE/1), reset +
+        Wait IDLE (evento 0x99660129); grava `RfuProbeResult` (64 bytes, magic
+        `RFUP`, flags bits 0..10, traps count lido de 0x0203E014 + checksum
+        FNV-1a) na SRAM; parser `tools/probe/read_rfu_sav.py` (testado com
+        save sintético). README do shim e do probe criados.
+      - **Aguardando teste do usuário**: copiar `open_agb_firm.firm` (133.120
+        bytes, 12:19) + `tools/probe/rfu_probe/rfu_probe.gba` (60.736 bytes,
+        12:17) para o SD (backup do firmware anterior; `linkChannel=false`
+        recomendado), rodar `rfu_probe.gba`, foto da tela
+        (`flags=07FF/07FF ... DONE`) + `rfu_probe.sav` para
+        `py -3 tools/probe/read_rfu_sav.py`. Se falhar: `traps=0` indica hook
+        não executado; reboot/`running...` indica problema ao executar a cave
+        `0x09F00000`; bits faltando + valores salvos indicam qual etapa do
+        modelo falhou.
+      - **Depois do probe 4**: IRQ7/IF7 real (SIO dummy) e tick para modo
+        IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
+        `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no
+        ARM11 (hoje tabela vem pronta do probe); testar com
+        `LinkRawWireless_demo.gba`/jogos.
       - **Firmware** `open_agb_firm.firm` 124928 bytes (11:23) com overlay +
         probe 3. Depois: shim RFU no ARM7 usando o canal KEYCNT para tráfego
         assíncrono com o ARM11.
@@ -473,14 +545,17 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Próximo passo prático: **Marco 3 — shim RFU no ARM7**. Validado até aqui:
-trap SWI genérico (probe 3), overlay persistente, canal KEYCNT
-linkChannel (GBA↔ARM11, ~22–29 KB/s). Planejar/implementar: shim no ARM7
-(handler SWI de trap + encaminhamento BIOS + shadow SIOCNT/RCNT/SIODATA32 +
-SIO dummy + modelo gpSP `rfu.c` + filas/estado; colocado em cave na FCRAM pelo
-ARM11) falando com o ARM11 pelo canal KEYCNT (`link_proto.h`/linkChannel);
-testar com ROM de teste que usa `LinkRawWireless` (login + Hello + Setup +
-Broadcast + SystemStatus sem peers).
+Próximo passo prático (aguardando usuário): **teste do probe 4 (shim RFU) em
+hardware**. Copiar `open_agb_firm.firm` (133.120 bytes, 12:19) e
+`tools/probe/rfu_probe/rfu_probe.gba` (60.736 bytes, 12:17) para o SD
+(backup do firmware atual; `linkChannel=false` recomendado). Rodar
+`rfu_probe.gba`; a tela deve mostrar `flags=07FF/07FF`, `login=1 ver=1 stat=1
+cfg=1`, `host=1 acc=1 wait=1 stop=1`, `disc=1 arm=1 sram=1`, `ver=00830117`,
+`wait=99660128 00000F0F 80000000`, `disc=99660129 0000000F 80000000`,
+`err=996601EE/1 traps=N`, `DONE`. Pressionar POWER e enviar `rfu_probe.sav` +
+foto; conferir com `py -3 tools/probe/read_rfu_sav.py`. Em seguida: IRQ7/IF7
+real + tick para modo IRQ/assíncrono, transporte RFU pelo canal KEYCNT,
+scanner de sites em C no ARM11 e teste com `LinkRawWireless_demo.gba`/jogos.
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)
 

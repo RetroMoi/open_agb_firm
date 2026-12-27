@@ -21,7 +21,7 @@ include $(TOPDIR)/../libraries/libn3ds/libn3ds11.mk
 BUILD		:=	build
 SOURCES		+=	../source ../source/arm11 ../libraries/inih
 DATA		:=
-INCLUDES	+=	../include ../libraries
+INCLUDES	+=	../include ../libraries ../shim/include ../shim
 DEFINES		:=	-D__ARM11__ -D__3DS__ -DLIBN3DS_LEGACY=1 -DVERS_STRING=\"$(VERS_STRING)\" \
 				-DVERS_MAJOR=$(VERS_MAJOR) -DVERS_MINOR=$(VERS_MINOR)
 ASSETS		:=
@@ -71,6 +71,7 @@ ifneq ($(BUILD),$(notdir $(CURDIR)))
 
 export OUTPUT	:=	$(CURDIR)/$(TARGET)
 export TOPDIR	:=	$(CURDIR)
+export SHIM_DIR	:=	$(abspath $(CURDIR)/../shim)
 
 export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 					$(foreach dir,$(DATA),$(CURDIR)/$(dir)) \
@@ -144,7 +145,13 @@ $(OUTPUT)11.bin	:	$(OUTPUT)11.elf
 	@$(OBJCOPY) -O binary $< $@
 	@echo built ... $(notdir $@)
 
-$(OFILES_SOURCES) : $(HFILES)
+$(OFILES_SOURCES) : $(HFILES) $(SHIM_DIR)/shim_blob.h
+
+$(SHIM_DIR)/shim_blob.h: FORCE
+	@$(MAKE) --no-print-directory -C $(SHIM_DIR) all
+
+.PHONY: FORCE
+FORCE:
 
 $(OUTPUT)11.elf	:	$(OFILES)
 

@@ -1,0 +1,82 @@
+/*
+ *   This file is part of open_agb_firm
+ *   Copyright (C) 2026 open_agb_firm contributors
+ *
+ *   This program is free software: you can redistribute it and/or modify
+ *   it under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ */
+
+// Shared constants between the ARM11 firmware (which patches the ROM and
+// installs the shim) and the ARM7 shim blob running in the GBA ROM cave.
+
+#pragma once
+
+#include <stdint.h>
+
+typedef uint8_t  u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef int32_t  s32;
+
+#define SHIM_CAVE_BASE        0x09F00000u // Top of the GBA 32 MiB ROM window (FCRAM).
+#define SHIM_BLOB_MAX         0x00008000u // Space reserved for the shim code/data.
+
+#define SHIM_SITE_TABLE_BASE  0x09F08000u // Site table written by the ARM11.
+#define SHIM_MAX_SITES        128u        // SWI imm8 index range: 0x80..0xFF.
+
+// Small mutable state region at the top of EWRAM (8 KiB).
+#define SHIM_STATE_BASE       0x0203E000u
+#define SHIM_STATE_SIZE       0x00002000u
+#define SHIM_STATE_MAGIC      0x4D494853u // "SHIM"
+#define SHIM_RFU_STATE_OFFSET 0x00000100u // RfuState starts here (SioState at base).
+
+#define SHIM_MAGIC            0x5346414Fu // "OAFS"
+#define SHIM_VERSION          1u
+
+// SWI traps: imm8 = 0x80 + site index (0..127).
+// Thumb: low 8 bits of the 16-bit SWI opcode.
+// ARM: bits 16-23 of the 24-bit immediate (ARM/GBA ABI).
+#define SHIM_SWI_BASE         0x80u
+
+typedef struct
+{
+	u32 magic;         // SHIM_MAGIC
+	u32 version;       // SHIM_VERSION
+	u32 handlerAddr;   // &shimSwiTrap
+	u32 siteTableAddr; // SHIM_SITE_TABLE_BASE
+	u32 stateAddr;     // SHIM_STATE_BASE
+	u32 blobSize;      // total bytes to copy to SHIM_CAVE_BASE
+	u32 reserved[2];
+} ShimHeader;
+
+typedef struct
+{
+	u32 origInstr; // Original instruction (Thumb: low 16 bits; ARM: 32 bits with cond).
+	u32 addr;      // Original GBA address (diagnostics / PC-relative sites).
+} ShimSite;
+
+typedef struct
+{
+	u32 magic;     // 'SITE' = 0x45544953
+	u32 version;   // 1
+	u32 countThumb;
+	u32 countArm;
+	ShimSite thumb[SHIM_MAX_SITES];
+	ShimSite arm[SHIM_MAX_SITES];
+} ShimSiteTable;
+
+#define SHIM_SITE_TABLE_MAGIC 0x45544953u
+
+// VCOUNT access (0x04000006 on GBA; overridden by the host test harness).
+#ifndef SHIM_HOST_TEST
+#define SHIM_VCOUNT() ((u32)(*(volatile u16*)0x04000006u & 0xFFu))
+#else
+extern u16 shim_host_vcount;
+#define SHIM_VCOUNT() ((u32)(shim_host_vcount & 0xFFu))
+#endif
+
+// Descriptor embedded in a ROM to point the firmware at a prebuilt site table
+// (used by probe ROMs before the generic C scanner exists):
+// words: "OAFL"(0x4C46414F) "RFU1"(0x31554652) tableAddr countThumb countArm.

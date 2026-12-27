@@ -233,14 +233,16 @@ Nossa branch de trabalho `wireless-adapter` parte da `wireless-link-channel`.
    EWRAM do GBA em modo GBA — **refutado** (ARM9 lê zeros e não mantém escritas
    próprias; só save via `gba_save_map`). Validar agora o canal KEYCNT
    (`linkChannel`) em hardware com `gba/linktest`.
-3. **Shim ARM7 mínimo**: handler SWI (fast path BIOS + trap SIO), emulação de
-   SIOCNT/RCNT/SIODATA32, SIO dummy real, cave na FCRAM (gravada pelo ARM11) e
-   vetor SWI instalado pelo ARM9 via `a7_vector` (PXI). Testar com ROM de teste
-   que usa `LinkRawWireless` (login + Hello + Setup + Broadcast + SystemStatus
-   sem peers).
-4. **Porte do modelo RFU** (`gpsp rfu.c`/`serial.c`) para o shim, com filas
-   TX/RX trocadas com o ARM11 pelo canal KEYCNT (`linkChannel`); ARM11
-   UI/config/rede.
+3. **Shim ARM7**: handler SWI (fast path BIOS + trap SIO), emulação de
+   SIOCNT/RCNT/SIODATA32, modelo RFU (gpSP `rfu.c`), cave na FCRAM
+   (`0x09F00000`) + estado em EWRAM (`0x0203E000`), tabela de sites +
+   descritor `OAFLRFU1` instalados pelo ARM11. **v1 feita (polling, sem IRQ de
+   SIO e sem rede)**: `shim/` + `tools/probe/rfu_probe/`; testes host passando;
+   aguardando hardware. Falta: IRQ7/IF7 real + tick, transporte KEYCNT
+   (`rfu_net_send`/`rfu_net_poll`), scanner de sites em C no ARM11.
+4. **Transporte**: canal KEYCNT (`linkChannel`) para tráfego RFU assíncrono
+   com o ARM11 (validado em hardware no `linktest`, ~22–29 KB/s); depois
+   revise dev PC/UDP → IR → Wi-Fi e UI/config.
 5. **Transporte dev (PC/UDP)** e harness peer; testar dois clientes (ex.: Pokémon
    Emerald/FRLG: Union Room/recursos wireless, troca/batalha direta).
 6. **Transporte local (IR)** entre dois 3DS; depois Wi-Fi.
