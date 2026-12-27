@@ -450,6 +450,15 @@ lógica de rede.
         `armCpuSet = 0xEF0B0000`). Firmware não mudou (11:23, 124928 bytes).
         **Aguardando novo teste do usuário só com o novo `swi_probe.gba`
         (56748 bytes, 11:37).**
+      - **TESTE DO PROBE 3 EM HARDWARE (2026-12-27, rodada 2) — PASSOU**: tela
+        `SWI PROBE v3 / bios vb=1 cs=1 cf=1 ac=1 / vb ticks=842725 / t80
+        1000>1100 t81 1000>1200 / a80 2000>2100 a81 2000>2200 / sram=OK DONE`;
+        parser no `swi_probe.sav` (32768 bytes): checksum OK e todos os 9 checks
+        PASS; VBlank 842725 ticks (3 frames). Salvo em
+        `tools/probe/swi_probe/RESULTS.md`. **Trap SWI genérico validado em
+        hardware** (hook via PXI + forward BIOS Thumb/ARM + custom 0x80/0x81
+        Thumb/ARM + SRAM). Próximo: **Marco 3 — shim RFU no ARM7** (usar o
+        trap SWI + canal KEYCNT `linkChannel` como transporte com o ARM11).
       - **Firmware** `open_agb_firm.firm` 124928 bytes (11:23) com overlay +
         probe 3. Depois: shim RFU no ARM7 usando o canal KEYCNT para tráfego
         assíncrono com o ARM11.
@@ -464,16 +473,14 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Próximo passo prático (aguardando usuário): copiar apenas o novo
-`tools/probe/swi_probe/swi_probe.gba` (56748 bytes, 11:37 — corrigido o
-encoding ARM dos SWIs; o firmware de 11:23 é o mesmo, 124928 bytes) para o SD;
-`linkChannel` pode ficar `true` ou `false`; rodar `swi_probe.gba`, conferir a
-tela `SWI PROBE v3` (`bios vb=1 cs=1 cf=1 ac=1`, `t80 1000>1100 t81
-1000>1200`, `a80 2000>2100 a81 2000>2200`, `sram=OK DONE`), pressionar POWER e
-enviar `swi_probe.sav` + foto. Em seguida: iniciar o shim RFU real no ARM7 (SWI
-trap + shadow SIOCNT/RCNT/SIODATA32 + SIO dummy + modelo gpSP `rfu.c` + cave na
-FCRAM) usando o canal KEYCNT (`link_proto.h`/linkChannel) para o tráfego
-assíncrono com o ARM11.
+Próximo passo prático: **Marco 3 — shim RFU no ARM7**. Validado até aqui:
+trap SWI genérico (probe 3), overlay persistente, canal KEYCNT
+linkChannel (GBA↔ARM11, ~22–29 KB/s). Planejar/implementar: shim no ARM7
+(handler SWI de trap + encaminhamento BIOS + shadow SIOCNT/RCNT/SIODATA32 +
+SIO dummy + modelo gpSP `rfu.c` + filas/estado; colocado em cave na FCRAM pelo
+ARM11) falando com o ARM11 pelo canal KEYCNT (`link_proto.h`/linkChannel);
+testar com ROM de teste que usa `LinkRawWireless` (login + Hello + Setup +
+Broadcast + SystemStatus sem peers).
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)
 
