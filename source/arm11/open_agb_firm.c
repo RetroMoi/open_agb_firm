@@ -45,6 +45,10 @@
 
 static KHandle g_frameReadyEvent = 0;
 
+// Diagnostico experimental do probe 2b (overlay/SWI/ARM9<->EWRAM).
+static u32 g_probeQueryBuf[8];
+static u32 g_probeFrames = 0;
+
 
 
 static u32 fixRomPadding(const u32 romFileSize)
@@ -379,6 +383,24 @@ void oafUpdate(void)
 	updateBacklight();
 	waitForEvent(g_frameReadyEvent);
 	clearEvent(g_frameReadyEvent);
+
+	// Diagnostico do probe 2b: a cada 32 frames consulta o estado do ARM9 e
+	// imprime na tela de baixo (console).
+	if((++g_probeFrames & 31u) == 1u)
+	{
+		const u32 cmd[2] = {(u32)g_probeQueryBuf, sizeof(g_probeQueryBuf)};
+		PXI_sendCmd(IPC_CMD9_PROBE_QUERY, cmd, 2);
+		ee_printf("\x1b[2J\x1b[HPROBE Q f=%u\n"
+		          "armed=%u cnt=%u hb=%u\n"
+		          "magic=%08X seq=%u ack=%u\n"
+		          "hb40=%08X iwram=%08X\n",
+		          (unsigned)g_probeFrames,
+		          (unsigned)g_probeQueryBuf[0], (unsigned)g_probeQueryBuf[1],
+		          (unsigned)g_probeQueryBuf[2],
+		          (unsigned)g_probeQueryBuf[3], (unsigned)g_probeQueryBuf[4],
+		          (unsigned)g_probeQueryBuf[7],
+		          (unsigned)g_probeQueryBuf[5], (unsigned)g_probeQueryBuf[6]);
+	}
 }
 
 void oafFinish(void)

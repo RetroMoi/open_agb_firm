@@ -41,8 +41,13 @@
 #define MAILBOX_PAGE_BASE      (0x080FF000u)
 #define MPU_REGION_4KiB        (0b01011u)
 
+#define PROBE_IWRAM_MARKER_A9  (0x080BFC00u) // GBA 0x03007C00 -> ARM9 IWRAM window.
+#define PROBE_IWRAM_MARKER_GBA (0x03007C00u)
+#define PROBE_IWRAM_MARKER_VAL (0xDEADC0DEu)
+
 static volatile bool g_probeArmed = false;
 static volatile u32 g_probeCount = 0;
+static volatile u32 g_probeHbCount = 0;
 
 
 // Called from the PXI IRQ handler (IPC_CMD9_PROBE_ARM), sent by ARM11 right
@@ -50,6 +55,20 @@ static volatile u32 g_probeCount = 0;
 void arm9ProbeArm(void)
 {
 	g_probeArmed = true;
+}
+
+// Called from the PXI IRQ handler (IPC_CMD9_PROBE_QUERY). Fills 8 u32 for the
+// ARM11 diagnostic print: [armed, count, hbCount, magic, reqSeq, hb, iwramMarker, ackSeq].
+void arm9ProbeQuery(u32 *const out)
+{
+	out[0] = g_probeArmed ? 1u : 0u;
+	out[1] = g_probeCount;
+	out[2] = g_probeHbCount;
+	out[3] = *(volatile u32*)(PROBE_MB_A9_ADDR + 0u);
+	out[4] = *(volatile u32*)(PROBE_MB_A9_ADDR + 4u);
+	out[5] = *(volatile u32*)PROBE_HB_A9_ADDR;
+	out[6] = *(volatile u32*)PROBE_IWRAM_MARKER_A9;
+	out[7] = *(volatile u32*)(PROBE_MB_A9_ADDR + 32u);
 }
 
 // Remaps MPU region 3 to cover the mailbox page as uncached/non-buffered.
@@ -170,6 +189,7 @@ int main(void)
 	{
 		// Heartbeat: prova para o GBA que este loop esta rodando e que a
 		// escrita ARM9 -> EWRAM e visivel.
+		g_probeHbCount = hbCount;
 		if((++hbCount & 0x3Fu) == 0u) *hb = hbCount;
 
 		if(mb->magic == PROBE_MB_MAGIC)

@@ -29,6 +29,10 @@ __attribute__((used)) static const char kSaveSignature[] = "SRAM_V113";
 #define SWI_PROBE_VERSION 2u
 #define MB_TIMEOUT_LOOPS  150000u
 
+/* Marcador em IWRAM para o ARM9 ler pela janela 0x080B8000 (probe query). */
+#define PROBE_IWRAM_MARKER_GBA (0x03007C00u)
+#define PROBE_IWRAM_MARKER_VAL (0xDEADC0DEu)
+
 typedef struct
 {
 	u32 magic;
@@ -190,6 +194,7 @@ int main(void)
 	g_res.version = SWI_PROBE_VERSION;
 
 	iprintf("SWI PROBE v1\nrunning...\n");
+	*(volatile u32*)PROBE_IWRAM_MARKER_GBA = PROBE_IWRAM_MARKER_VAL;
 
 	/* 1. BIOS SWIs antes do hook. */
 	testBiosSwi(&g_res.vblank_before_ticks, &g_res.vblank_before_ok,
