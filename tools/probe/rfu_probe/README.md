@@ -35,6 +35,29 @@ o descritor `OAFLRFU1`, copia o shim para a cave (`0x09F00000`), a tabela para
 Resultado na SRAM (`RfuProbeResult`, 64 bytes, magic `RFUP`, checksum FNV-1a)
 e resumo na tela (`flags=07FF/07FF`, `login=1 ver=1 ...`, `DONE`).
 
+## v2 (probe atual)
+
+- Todos os acessos SIO do C passam por helpers em assembly
+  (`sio_helpers.s`: `rdSiocnt/wrSiocnt`, `rdSiodata32/wrSiodata32`,
+  `rdRcnt/wrRcnt` em Thumb; `arm_helpers.s`: `armReadSiodata`,
+  `armWriteSiodata`, `armReadSiocnt` em ARM), então o scanner acha exatamente
+  6 sites Thumb + 3 ARM (o código -O2 anterior tinha acessos em cabeçalhos de
+  loop que o scanner linear não detectava).
+- Espera 3 frames (VCOUNT) antes do primeiro acesso SIO, para garantir que o
+  hook SWI via PXI já foi instalado.
+- Estágio 0: teste básico `wrSiodata32(0x11223344)` → `rdSiodata32()` e
+  leitura de diagnóstico (magic do estado `SHIM` em 0x0203E000, magic/counts
+  da tabela de sites em 0x09F08000, SIOCNT/SIODATA32/RCNT shadow, trapCount).
+- Resultado na SRAM: `RfuProbeResult` v2 (100 bytes, magic `RFUP`, checksum
+  FNV-1a) + linhas de diagnóstico na tela (`tr=`, `tb=`, `sc=`). Parser:
+  `tools/probe/read_rfu_sav.py` (v2).
+
+## Versão anterior (v1)
+
+Foi a primeira executada em hardware (12:17): flags=0x0400 (só SRAM),
+traps=138, arm=0x04000120 → nenhum acesso SIO teve efeito no shim. Diagnóstico
+e correções acima.
+
 ## Como rodar no 3DS
 
 1. Backup do firmware atual no SD; copie `open_agb_firm.firm` (build novo) e

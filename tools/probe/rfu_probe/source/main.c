@@ -28,13 +28,17 @@ typedef uint32_t u32;
 
 __attribute__((used)) static const char kSaveSignature[] = "SRAM_V113";
 
-#define SIO_CNT    (*(volatile u16*)0x04000128u)
-#define SIO_DATA32 (*(volatile u32*)0x04000120u)
-#define SIO_RCNT   (*(volatile u16*)0x04000134u)
-#define SIO_DATA8  (*(volatile u16*)0x0400012Au)
+// All SIO accesses go through these assembly helpers (sio_helpers.s /
+// arm_helpers.s) so every access is a self-contained trap site.
+extern u16 rdSiocnt(void);
+extern void wrSiocnt(u16 v);
+extern u32 rdSiodata32(void);
+extern void wrSiodata32(u32 v);
+extern u16 rdRcnt(void);
+extern void wrRcnt(u16 v);
 
 #define RFU_PROBE_MAGIC   0x50554652u /* "RFUP" little-endian */
-#define RFU_PROBE_VERSION 1u
+#define RFU_PROBE_VERSION 2u
 
 #define SHIM_STATE_ADDR   0x0203E000u
 #define SHIM_TRAPCOUNT_OFF 20u
@@ -67,6 +71,16 @@ typedef struct
 	u32 disc_words[3];
 	u32 arm_val;
 	u32 trap_count;
+	// Diagnostics of the shim (saved even if all tests fail).
+	u32 state_magic;   // 0x0203E000
+	u32 sio_siocnt;    // 0x0203E004 (u16)
+	u32 sio_siodata32; // 0x0203E008
+	u32 sio_rcnt;      // 0x0203E006 (u16)
+	u32 tbl_magic;     // 0x09F08000
+	u32 tbl_thumb;     // 0x09F08008
+	u32 tbl_arm;       // 0x09F0800C
+	u32 test_rd;       // rdSiodata32() after wrSiodata32(0x11223344)
+	u32 test_traps;    // trapCount after the test above
 	u32 checksum;
 } RfuProbeResult;
 
@@ -103,25 +117,25 @@ static int sramSave(void)
 // ---------------------------------------------------------------------------
 static void setBitSiocnt(int bit, int on)
 {
-	u16 v = SIO_CNT;
+	u16 v = rdSiocnt();
 	if(on) v |= (u16)(1u << bit);
 	else   v &= (u16)~(1u << bit);
-	SIO_CNT = v;
+	wrSiocnt(v);
 }
 
 static int spiTransfer(u32 data, int customAck, u32 maxPolls, u32 *out)
 {
-	SIO_DATA32 = data;
+	wrSiodata32(data);
 	setBitSiocnt(14, 0);
 	setBitSiocnt(3, 0);  // SO low (enableTransfer)
 	setBitSiocnt(7, 1);  // start
-	while(SIO_CNT & 0x80u)
+	while(rdSiocnt() & 0x80u)
 	{
 		if(--maxPolls == 0u) return 0;
 	}
 	if(!customAck)
 		setBitSiocnt(3, 1); // SO high (disableTransfer)
-	*out = SIO_DATA32;
+	*out = rdSiodata32();
 	return 1;
 }
 
@@ -129,9 +143,9 @@ static int acknowledge(void)
 {
 	u32 guard = 20000u;
 	setBitSiocnt(3, 0); // SO low
-	while(!(SIO_CNT & 0x04u)) { if(--guard == 0u) return 0; }
+	while(!(rdSiocnt() & 0x04u)) { if(--guard == 0u) return 0; }
 	setBitSiocnt(3, 1); // SO high
-	while(SIO_CNT & 0x04u) { if(--guard == 0u) return 0; }
+	while(rdSiocnt() & 0x04u) { if(--guard == 0u) return 0; }
 	setBitSiocnt(3, 0); // SO low
 	return 1;
 }
@@ -140,21 +154,21 @@ static int reverseAck(int last)
 {
 	u32 guard = 20000u;
 	setBitSiocnt(3, 0); // SO low
-	while(SIO_CNT & 0x04u) { if(--guard == 0u) return 0; }
+	while(rdSiocnt() & 0x04u) { if(--guard == 0u) return 0; }
 	setBitSiocnt(3, 1); // SO high
-	while(!(SIO_CNT & 0x04u)) { if(--guard == 0u) return 0; }
+	while(!(rdSiocnt() & 0x04u)) { if(--guard == 0u) return 0; }
 	if(last)
 	{
 		setBitSiocnt(3, 0);
-		while(SIO_CNT & 0x04u) { if(--guard == 0u) return 0; }
+		while(rdSiocnt() & 0x04u) { if(--guard == 0u) return 0; }
 	}
 	return 1;
 }
 
 static void spiActivate(int speed2m, int slave)
 {
-	SIO_RCNT &= (u16)~0x8000u;
-	SIO_CNT = 0x1000u; // normal mode, 32-bit
+	wrRcnt(rdRcnt() & (u16)~0x8000u);
+	wrSiocnt(0x1000u); // normal mode, 32-bit
 	setBitSiocnt(3, 1); // disableTransfer: SO high
 	if(slave)
 	{
@@ -170,13 +184,13 @@ static void spiActivate(int speed2m, int slave)
 static void pingAdapter(void)
 {
 	// LinkGPIO::reset() + pingAdapter()
-	SIO_RCNT = 0x8000u;
-	SIO_CNT = 0u;
-	SIO_RCNT |= (u16)(1u << 7); // SO output
-	SIO_RCNT |= (u16)(1u << 5); // SD output
-	SIO_RCNT |= (u16)(1u << 1); // SD high
+	wrRcnt(0x8000u);
+	wrSiocnt(0u);
+	wrRcnt(rdRcnt() | (u16)(1u << 7)); // SO output
+	wrRcnt(rdRcnt() | (u16)(1u << 5)); // SD output
+	wrRcnt(rdRcnt() | (u16)(1u << 1)); // SD high
 	for(volatile u32 i = 0; i < 20000u; i++);
-	SIO_RCNT &= (u16)~(1u << 1); // SD low
+	wrRcnt(rdRcnt() & (u16)~(1u << 1)); // SD low
 }
 
 static int login(void)
@@ -263,11 +277,11 @@ static int slaveTransferWord(u32 *out)
 	u32 guard = 200000u;
 	setBitSiocnt(3, 0); // SO low
 	setBitSiocnt(7, 1); // start
-	while(SIO_CNT & 0x80u)
+	while(rdSiocnt() & 0x80u)
 	{
 		if(--guard == 0u) return 0;
 	}
-	*out = SIO_DATA32;
+	*out = rdSiodata32();
 	return 1;
 }
 
@@ -316,8 +330,33 @@ int main(void)
 	g_res.magic = RFU_PROBE_MAGIC;
 	g_res.version = RFU_PROBE_VERSION;
 
-	iprintf("RFU PROBE v1\nrunning...\n");
+	iprintf("RFU PROBE v2\nrunning...\n");
 	u32 flags = 0u;
+
+	// Give the ARM11/ARM9 time to install the SWI hook via PXI (3 frames).
+	{
+		volatile u16 *const vcount = (volatile u16*)0x04000006u;
+		u32 last = *vcount & 0xFFu, wraps = 0u;
+		while(wraps < 3u)
+		{
+			u32 v = *vcount & 0xFFu;
+			if(v < last) wraps++;
+			last = v;
+		}
+	}
+
+	// Stage 0: basic trap sanity check + shim/site-table diagnostics.
+	stage("0 trap test");
+	wrSiodata32(0x11223344u);
+	g_res.test_rd = rdSiodata32();
+	g_res.state_magic = *(volatile u32*)(SHIM_STATE_ADDR);
+	g_res.sio_siocnt = *(volatile u16*)(SHIM_STATE_ADDR + 4u);
+	g_res.sio_siodata32 = *(volatile u32*)(SHIM_STATE_ADDR + 8u);
+	g_res.sio_rcnt = *(volatile u16*)(SHIM_STATE_ADDR + 6u);
+	g_res.test_traps = *(volatile u32*)(SHIM_STATE_ADDR + SHIM_TRAPCOUNT_OFF);
+	g_res.tbl_magic = *(volatile u32*)0x09F08000u;
+	g_res.tbl_thumb = *(volatile u32*)0x09F08008u;
+	g_res.tbl_arm = *(volatile u32*)0x09F0800Cu;
 
 	// 1. Reset GPIO + login + HELLO.
 	stage("1 login");
@@ -359,10 +398,10 @@ int main(void)
 
 	// 7. ARM-mode accesses to SIODATA32.
 	stage("7 arm siodata");
-	SIO_DATA32 = 0x12345678u;
+	wrSiodata32(0x12345678u);
 	armWriteSiodata(0xA5A55A5Au);
-	u32 v1 = SIO_DATA32;
-	SIO_DATA32 = 0x87654321u;
+	u32 v1 = rdSiodata32();
+	wrSiodata32(0x87654321u);
 	u32 v2 = armReadSiodata();
 	u32 v3 = armReadSiocnt();
 	g_res.arm_val = v2;
@@ -421,7 +460,7 @@ int main(void)
 	if(sramSave()) flags |= FLAG_SRAM; // save final flags too
 
 	iprintf("\x1b[2J");
-	iprintf("RFU PROBE v1\n");
+	iprintf("RFU PROBE v2\n");
 	iprintf("flags=%04lX/%04lX\n", (unsigned long)flags, (unsigned long)FLAGS_ALL);
 	iprintf("login=%u ver=%u stat=%u cfg=%u\n",
 	        (flags & FLAG_LOGIN) ? 1u : 0u, (flags & FLAG_SYSVER) ? 1u : 0u,
@@ -441,6 +480,14 @@ int main(void)
 	iprintf("err=%08lX/%lu traps=%lu\n",
 	        (unsigned long)g_res.err_header, (unsigned long)g_res.err_code,
 	        (unsigned long)g_res.trap_count);
+	iprintf("tr=%08lX st=%08lX t=%lu\n",
+	        (unsigned long)g_res.test_rd, (unsigned long)g_res.state_magic,
+	        (unsigned long)g_res.test_traps);
+	iprintf("tb=%08lX %lu/%lu\n", (unsigned long)g_res.tbl_magic,
+	        (unsigned long)g_res.tbl_thumb, (unsigned long)g_res.tbl_arm);
+	iprintf("sc=%04lX sd=%08lX rc=%04lX\n",
+	        (unsigned long)g_res.sio_siocnt, (unsigned long)g_res.sio_siodata32,
+	        (unsigned long)g_res.sio_rcnt);
 	iprintf("DONE");
 
 	while(1) VBlankIntrWait();

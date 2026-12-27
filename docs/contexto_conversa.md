@@ -539,6 +539,30 @@ lógica de rede.
         shim por enquanto). Firmware recompilado: **133.120 bytes (12:57)**;
         `rfu_probe.gba` não mudou (60.736 bytes, 12:17). **Aguardando novo
         teste do usuário só com o firmware novo.**
+      - **TESTE 2 EM HARDWARE (firmware 12:57, rfu_probe 12:17) — rodou, mas
+        todos os checks RFU falharam**: tela `RFU PROBE v1 / flags=0400/07FF
+        / login=0 ver=0 ... sram=1 ... err=00000000/0 traps=138`; parser:
+        checksum OK, só `SRAM gravada/lida` PASS, `arm=0x04000120` (valor
+        literal do ponteiro, não o dado lido). O jogo NÃO crashou e a cave
+        executou (nenhum data abort). Diagnóstico: (a) o scanner Python linear
+        perdeu vários acessos SIO gerados pelo GCC -O2 em cabeçalhos de loop
+        (ex.: em `reverseAck`, o `ldrh r2,[r1,#0]` do loop foi omitido porque
+        havia um `b.n` antes e o scanner reseta constantes em branches
+        incondicionais; sites 0x08000304/316/etc. ausentes) → acessos não
+        patcheados iam para o SIO real; (b) possível tabela de sites não
+        visível/emulação não aplicada (arm_val=literal). **Probe v2 (15:05,
+        61.088 bytes)**: todos os acessos SIO passam por helpers asm
+        `sio_helpers.s` (6 sites Thumb: rd/wr SIOCNT, SIODATA32, RCNT) +
+        `arm_helpers.s` (3 ARM) → scanner encontra exatamente 6 Thumb + 3 ARM
+        (sem falsos negativos); adiciona espera de 3 frames antes do 1º acesso
+        (garante hook PXI instalado) e diagnóstico na SRAM (`state_magic`
+        0x0203E000, `tbl_magic` 0x09F08000, counts, `test_rd` após
+        wrSiodata32(0x11223344), `test_traps`, siocnt/siodata32/rcnt);
+        `RFU_PROBE_VERSION=2`, `RfuProbeResult` 100 bytes; parser atualizado
+        (v2, imprime diagnóstico e avisos). **Aguardando teste do usuário com
+        o firmware de 12:57 (inalterado) + `rfu_probe.gba` novo (61.088 bytes,
+        15:05).** Observação para o futuro scanner C: usar dataflow por
+        blocos/CFG em vez de sweep linear com reset em branch.
       - **Depois do probe 4**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no
@@ -558,17 +582,18 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Próximo passo prático (aguardando usuário): **teste do probe 4 (shim RFU) em
-hardware**. Copiar `open_agb_firm.firm` (133.120 bytes, 12:19) e
-`tools/probe/rfu_probe/rfu_probe.gba` (60.736 bytes, 12:17) para o SD
-(backup do firmware atual; `linkChannel=false` recomendado). Rodar
-`rfu_probe.gba`; a tela deve mostrar `flags=07FF/07FF`, `login=1 ver=1 stat=1
-cfg=1`, `host=1 acc=1 wait=1 stop=1`, `disc=1 arm=1 sram=1`, `ver=00830117`,
-`wait=99660128 00000F0F 80000000`, `disc=99660129 0000000F 80000000`,
-`err=996601EE/1 traps=N`, `DONE`. Pressionar POWER e enviar `rfu_probe.sav` +
-foto; conferir com `py -3 tools/probe/read_rfu_sav.py`. Em seguida: IRQ7/IF7
-real + tick para modo IRQ/assíncrono, transporte RFU pelo canal KEYCNT,
-scanner de sites em C no ARM11 e teste com `LinkRawWireless_demo.gba`/jogos.
+Próximo passo prático (aguardando usuário): **teste do probe 4 v2 (shim RFU) em
+hardware**. Copiar `open_agb_firm.firm` (133.120 bytes, 12:57 — inalterado
+desde o teste 2) e o novo `tools/probe/rfu_probe/rfu_probe.gba` (61.088 bytes,
+15:05) para o SD (backup do firmware; `linkChannel=false` recomendado). Rodar
+`rfu_probe.gba`; a tela deve mostrar `RFU PROBE v2`, `flags=07FF/07FF`,
+`login=1 ver=1 stat=1 cfg=1`, `host=1 acc=1 wait=1 stop=1`, `disc=1 arm=1
+sram=1`, linhas `tr=`/`tb=`/`sc=` de diagnóstico e `DONE`. Pressionar POWER e
+enviar `rfu_probe.sav` + foto; conferir com `py -3 tools/probe/read_rfu_sav.py`
+(imprime também avisos de diagnóstico: state_magic/tbl_magic/test_rd). Em
+seguida: IRQ7/IF7 real + tick para modo IRQ/assíncrono, transporte RFU pelo
+canal KEYCNT, scanner de sites em C no ARM11 (com dataflow/CFG) e teste com
+`LinkRawWireless_demo.gba`/jogos.
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)
 

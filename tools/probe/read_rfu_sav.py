@@ -10,11 +10,14 @@ import struct
 import sys
 
 MAGIC = 0x50554652  # "RFUP"
-VERSION = 1
+VERSION = 2
 FIELDS = [
     "magic", "version", "flags", "sysver_val", "hoststat_val",
     "wait0", "wait1", "wait2", "err_header", "err_code",
-    "disc0", "disc1", "disc2", "arm_val", "trap_count", "checksum",
+    "disc0", "disc1", "disc2", "arm_val", "trap_count",
+    "state_magic", "sio_siocnt", "sio_siodata32", "sio_rcnt",
+    "tbl_magic", "tbl_thumb", "tbl_arm", "test_rd", "test_traps",
+    "checksum",
 ]
 TOTAL_SIZE = 4 * len(FIELDS)
 
@@ -81,6 +84,17 @@ def main(argv: list[str]) -> int:
     print(f"  disc=0x{r['disc0']:08X} 0x{r['disc1']:08X} 0x{r['disc2']:08X}")
     print(f"  err=0x{r['err_header']:08X}/0x{r['err_code']:X} arm=0x{r['arm_val']:08X}")
     print(f"  trap_count={r['trap_count']}")
+    print(f"  diag: state_magic=0x{r['state_magic']:08X} "
+          f"tbl_magic=0x{r['tbl_magic']:08X} counts={r['tbl_thumb']}/{r['tbl_arm']}")
+    print(f"        test_rd=0x{r['test_rd']:08X} test_traps={r['test_traps']} "
+          f"siocnt=0x{r['sio_siocnt']:04X} rcnt=0x{r['sio_rcnt']:04X} "
+          f"siodata32=0x{r['sio_siodata32']:08X}")
+    if r["state_magic"] != 0x4D494853:
+        print("  ATENCAO: state_magic != 'SHIM' -> o handler SWI nunca inicializou o shim")
+    elif r["tbl_magic"] != 0x45544953:
+        print("  ATENCAO: tbl_magic != 'SITE' -> tabela de sites nao visivel no GBA")
+    elif r["test_rd"] != 0x11223344:
+        print("  ATENCAO: trap basico falhou (test_rd != 0x11223344)")
     return 0
 
 
