@@ -273,7 +273,19 @@ lógica de rede.
     `oafFinish`→`LGY_backupGbaSave`), pegar
     `/3ds/open_agb_firm/saves/sio_probe.sav` e rodar
     `py -3 tools/probe/read_sav.py caminho/sio_probe.sav`.
-  - **Aguardando o usuário rodar no 3DS e enviar o output do parser / .sav.**
+  - **Probe rodou em hardware (foto da tela, 2026-12-27)** — resumo exibido:
+    `1 c=5003 t=0156 OK; 2 c=5001 t=085E OK; 3 c=4003 t=00A2 OK;
+    4 c=4001 t=0264 OK; 5 c=5000 t=51AB TO; 6 c=5003 t=0142 OK;
+    7 c=5003 t=021B OK; irq n=1 if=0000; gpio=9 sram=OK; DONE`.
+    - Confirmado: SIO real completa transferência sem parceiro (32-bit 2MHz
+      = 342 ciclos ≈ 20,4 µs; 256kHz = 2142 ≈ 127,7 µs); 8-bit 2MHz = 162;
+      8-bit 256kHz = 612; gera IRQ serial (handler chamado 1x); clock externo
+      fica busy até timeout (forçar clock interno na transferência dummy);
+      sequência de reset RFU (RCNT GPIO) + 1a palavra de login funciona.
+    - `if=0000` no handler porque o dispatcher do libgba provavelmente já
+      reconhece/limpa IF antes de chamar o handler; `n=1` confirma a entrega.
+    - **Falta obter o `sio_probe.sav`** (SD não estava montado no Windows) para
+      ler rx32/rx8, bits de SIOCNT/IF, readbacks GPIO e snapshot multi-play.
   - Depois: montar segundo probe para overlay persistente + vetor SWI em runtime
     e acesso ARM9↔EWRAM (exige compilar open_agb_firm modificado no WSL; falta
     verificar dependências do Makefile: firm_builder/firmtool, dma330as).
