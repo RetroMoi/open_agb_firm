@@ -51,12 +51,11 @@ shimSwiTrap:
 	pop  {r0, r1}
 	ldr  pc, .Lbios_swi
 .Ltrap:
-	pop  {r0, r1}
+	pop  {r0, r1}             @ restaura r0/r1 do chamador
 	push {r0-r12, lr}         @ frame: [sp+0]=r0 .. [sp+48]=r12, [sp+52]=lr
-	mov  r1, sp
-	mrs  r2, spsr
-	@ r0 = trap imm (0x80..0xFF), r1 = &frame, r2 = caller CPSR
-	bl   shimTrapC
+	mov  r0, sp               @ arg0 = &frame
+	mrs  r1, spsr             @ arg1 = caller CPSR
+	bl   shimTrapC            @ C extrai o indice do site de LR/SPSR
 	pop  {r0-r12, lr}
 	movs pc, lr               @ return restoring caller CPSR/flags
 

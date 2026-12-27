@@ -563,6 +563,27 @@ lógica de rede.
         o firmware de 12:57 (inalterado) + `rfu_probe.gba` novo (61.088 bytes,
         15:05).** Observação para o futuro scanner C: usar dataflow por
         blocos/CFG em vez de sweep linear com reset em branch.
+      - **TESTE 3 EM HARDWARE (firmware 12:57, rfu_probe v2 15:05) — diagnóstico
+        decisivo**: `flags=0400/07FF`, `traps=175`, `tr=04000120`,
+        `st=4D494853` (SHIM ok), `t=2` (2 traps no estágio 0),
+        `tb=45544953 6/3` (tabela SITE visível no GBA, counts certos),
+        `sc=0000 sd=00000000 rc=0000` → handler rodou, tabela visível, mas a
+        instrução original não foi emulada (siodata32 continuou 0 e
+        rdSiodata32 devolveu o endereço literal). **CAUSA RAIZ achada no
+        `shim/source/shim_entry.s`**: o handler calculava o índice do trap em
+        r0, mas fazia `pop {r0, r1}` (restaurando o r0 do chamador) ANTES de
+        chamar `shimTrapC(imm=r0, ...)`; assim o C recebia `imm = r0 do
+        chamador` (ex.: 0x04000120 → idx 0x20 ≥ countThumb 6 → nenhum site
+        executado; em `wrSiodata32(0x11223344)` idx=0x44). **Corrigido às
+        15:18**: `.Ltrap` agora só faz `pop {r0,r1}; push {r0-r12,lr};
+        mov r0,sp; mrs r1,spsr; bl shimTrapC` e o `shimTrapC(u32 *frame,
+        u32 spsr)` (shim_main.c) extrai o imm8 do próprio SWI salvo em
+        `frame[13]` (LR): Thumb `*(u16*)((lr&~1)-2) & 0xFF`, ARM
+        `(*(u32*)(lr-4)>>16) & 0xFF`, e chama `shim_sio_site(imm, frame,
+        spsr)`. Blob novo 8.620 bytes (header 0x21AC), host tests passando.
+        Firmware recompilado: **133.120 bytes (15:18)**; `rfu_probe.gba` não
+        mudou (61.088 bytes, 15:05). **Aguardando teste do usuário só com o
+        firmware novo.**
       - **Depois do probe 4**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no
@@ -583,14 +604,14 @@ lógica de rede.
   sites não reconhecidos).
 
 Próximo passo prático (aguardando usuário): **teste do probe 4 v2 (shim RFU) em
-hardware**. Copiar `open_agb_firm.firm` (133.120 bytes, 12:57 — inalterado
-desde o teste 2) e o novo `tools/probe/rfu_probe/rfu_probe.gba` (61.088 bytes,
-15:05) para o SD (backup do firmware; `linkChannel=false` recomendado). Rodar
-`rfu_probe.gba`; a tela deve mostrar `RFU PROBE v2`, `flags=07FF/07FF`,
-`login=1 ver=1 stat=1 cfg=1`, `host=1 acc=1 wait=1 stop=1`, `disc=1 arm=1
-sram=1`, linhas `tr=`/`tb=`/`sc=` de diagnóstico e `DONE`. Pressionar POWER e
-enviar `rfu_probe.sav` + foto; conferir com `py -3 tools/probe/read_rfu_sav.py`
-(imprime também avisos de diagnóstico: state_magic/tbl_magic/test_rd). Em
+hardware com o firmware corrigido**. Copiar `open_agb_firm.firm` (133.120
+bytes, **15:18** — correção do índice do trap no shimSwiTrap) para o SD
+(backup do firmware; `linkChannel=false` recomendado); o `rfu_probe.gba` v2
+(61.088 bytes, 15:05) é o mesmo do teste anterior. Rodar `rfu_probe.gba`; a
+tela deve mostrar `RFU PROBE v2`, `flags=07FF/07FF`, `login=1 ver=1 stat=1
+cfg=1`, `host=1 acc=1 wait=1 stop=1`, `disc=1 arm=1 sram=1`, `tr=11223344
+st=4D494853 t=2`, `tb=45544953 6/3`, `DONE`. Pressionar POWER e enviar
+`rfu_probe.sav` + foto; conferir com `py -3 tools/probe/read_rfu_sav.py`. Em
 seguida: IRQ7/IF7 real + tick para modo IRQ/assíncrono, transporte RFU pelo
 canal KEYCNT, scanner de sites em C no ARM11 (com dataflow/CFG) e teste com
 `LinkRawWireless_demo.gba`/jogos.
