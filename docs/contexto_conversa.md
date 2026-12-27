@@ -386,15 +386,56 @@ lógica de rede.
       11:06) = fork `wireless-link-channel` + overlay persistente. `gba/linktest`
       compilado: `C:\Users\santa\open_agb_firm\gba\linktest\linktest.gba`
       (57924 bytes, 11:06).
-    - **Próximo teste**: copiar `open_agb_firm.firm` + `linktest.gba` para o SD,
-      colocar `linkChannel=true` em `[advanced]` do
-      `/3ds/open_agb_firm/config.ini`, rodar `linktest.gba` e reportar a tela
-      (deve mostrar "Connected. Protocol v1" e 3 testes ok/bad/B/s/max us +
-      retry/skew/ghost + A11 crc/tmo/abr/gl). Depois: instalar hook SWI por PXI
-      direto (ARM11→ARM9, sem mailbox) e retomar o probe de SWI; depois o shim
-      RFU usa o canal KEYCNT para tráfego assíncrono com o ARM11.
-      - Obs.: o `swi_probe.gba` atual depende do mailbox antigo (não funciona
-        mais com o firmware limpo); será adaptado para o hook via PXI.
+    - **TESTE DO `linkChannel` EM HARDWARE (2026-12-27) — PASSOU**: firmware
+      limpo de 11:06 (`open_agb_firm.firm` 124928 bytes, overlay persistente +
+      `linkChannel=true` no config.ini) + `gba/linktest/linktest.gba` (57924
+      bytes). Tela: `Connected. Protocol v1`; teste1 16B: ok 1000 bad 0,
+      22210 B/s, max 2544 us; teste2 0-255B: ok 1000 bad 0, 28979 B/s, max
+      9536 us; teste3 com IRQ 3ms+DMA: ok 1000 bad 0, 23694 B/s, max 11672 us;
+      `retry 0 skew 0 ghost 0`; `A11 crc 0 tmo 0 abr 0 gl 0`; `link ok`.
+      Resultados em `gba/linktest/RESULTS.md`. **Canal GBA↔ARM11 validado em
+      hardware** (transporte adotado para o shim RFU; ~22–29 KB/s; latência
+      máx 2,5–11,7 ms/frame).
+    - **Probe 3 pronto (SWI hook via PXI direto, sem mailbox; aguardando teste
+      do usuário)**: `libn3ds` ganhou `IPC_CMD9_SET_GBA_SWI_HOOK = MAKE_CMD9(0,0,1)`,
+      `LGY_setGbaSwiHook(handlerAddr)` em `lgy9.c` (escreve `a7_vector[0] =
+      0xEA000018`, `[7] = handlerAddr`, `[2] = 0xE59FF00C`) e o case em
+      `ipc_handler.c`. No ARM11 (`source/arm11/open_agb_firm.c`),
+      `findSwiHookHandler()` varre o ROM carregado em `LGY_ROM_LOC` por
+      `0x4C46414F, 0x31485753` ("OAFLSWH1") e retorna o u32 seguinte (endereço
+      do handler); após `LGY11_switchMode()` envia `PXI_sendCmd(
+      IPC_CMD9_SET_GBA_SWI_HOOK, ...)` se achou. ROMs sem o descritor não são
+      afetadas.
+      - **Linker GC**: a primeira tentativa com seção fixa `.swi_trap_fixed =
+        0x0800F000` gerou LMA errado (0x0e01cd1c) e ROM de 100 MB (revertida);
+        `__attribute__((used, retain))` não funciona (GCC do devkitARM ignora
+        `retain` com warning). Solução adotada: handler em `.text.swi_trap`
+        normal (endereço resolvido pelo linker, `0x08000530`) + descritor
+        `g_swiHookDesc` no `.rodata` (offset `0x7c44` na ROM) mantido por uma
+        referência forçada em `main()` (`const SwiHookDescriptor *volatile
+        descRef = &g_swiHookDesc; (void)descRef->magic0;`). Verificado com
+        `nm`/busca na ROM: `OAFLSWH1` presente, ponteiro do handler no offset
+        `0x7c4c` = `0x08000530`.
+      - **ROM v3** (`tools/probe/swi_probe`, `swi_probe.gba` 56740 bytes, 11:22):
+        `source/swi_handler.s` com `swiTrapHandler` ARM (push r1/r2/r3/r12;
+        lê SPSR p/ detectar Thumb; Thumb: `ldrh [lr&~1 - 2] & 0xFF`; ARM: `ldr
+        [lr-4] & 0x00FFFFFF`; `imm < 0x80` → restaura e salta para `0x140`;
+        `0x80` → `r0 += 0x100`; `0x81` → `r0 += 0x200`; outros → `r0 += 0x1000`;
+        retorno `movs pc, lr`) + helpers `thumbSwi80/81`, `armSwi80/81`,
+        `armCpuSet`. `main.c` testa: 1) VBlankIntrWait Thumb (3 frames, 700k–980k
+        ticks), 2) CpuSet Thumb, 3) CpuFastSet Thumb, 4) CpuSet via ARM
+        (`armCpuSet` SWI 0x0B), 5) custom Thumb 80/81 (in 0x1000 → out 0x1100/
+        0x1200) e ARM 80/81 (in 0x2000 → out 0x2100/0x2200); grava
+        `SwiProbeResult` v3 (64 bytes, magic "SWIP", version 3, FNV-1a) na SRAM
+        e mostra `SWI PROBE v3` com `bios vb/cs/cf/ac`, `vb ticks`, `t80/t81`,
+        `a80/a81`, `sram=OK DONE`. `tools/probe/read_swi_sav.py` atualizado
+        para v3. README do probe atualizado para v3 (nota: `a7_vector[7]` é o
+        slot do FIQ — aceitável no probe pois libgba usa IRQ; no shim real
+        preferir `a7_vector[2] = b <handler>` (branch ARM de 24 bits alcança
+        0x08000000) para não sobrescrever o FIQ).
+      - **Firmware** `open_agb_firm.firm` 124928 bytes (11:23) com overlay +
+        probe 3. Depois: shim RFU no ARM7 usando o canal KEYCNT para tráfego
+        assíncrono com o ARM11.
     - Obs.: `open_agb_firm.firm` experimental deve ser substituído no SD com
       backup do original; save do probe em `/3ds/open_agb_firm/saves/swi_probe.sav`
       (game code SIOS, SRAM 256k). Para pegar o `.sav`: após `DONE`, foto da tela
@@ -406,13 +447,16 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Próximo passo prático (aguardando usuário): copiar o firmware limpo de 11:06
-(`open_agb_firm.firm` 124928 bytes) e `gba/linktest/linktest.gba` (57924 bytes)
-para o SD; ajustar `linkChannel=true` em `[advanced]` do config.ini; rodar
-`linktest.gba` no open_agb_firm e reportar/enviar foto da tela do GBA (conexão +
-resultados dos 3 testes). Em seguida: instalar SWI hook via PXI direto
-(ARM11→ARM9) e adaptar o swi_probe; depois seguir para o shim RFU usando o canal
-KEYCNT como transporte ARM7↔ARM11.
+Próximo passo prático (aguardando usuário): copiar o firmware de 11:23
+(`open_agb_firm.firm`, 124928 bytes) e `tools/probe/swi_probe/swi_probe.gba`
+(56740 bytes, 11:22) para o SD (backup do firmware anterior); `linkChannel`
+pode ficar `true` ou `false` (probe 3 não depende do canal); rodar
+`swi_probe.gba`, conferir a tela `SWI PROBE v3` (`bios vb=1 cs=1 cf=1 ac=1`,
+`t80 1000>1100 t81 1000>1200`, `a80 2000>2100 a81 2000>2200`, `sram=OK DONE`),
+pressionar POWER e enviar `swi_probe.sav` + foto. Em seguida: iniciar o shim
+RFU real no ARM7 (SWI trap + shadow SIOCNT/RCNT/SIODATA32 + SIO dummy + modelo
+gpSP `rfu.c` + cave na FCRAM) usando o canal KEYCNT (`link_proto.h`/linkChannel)
+para o tráfego assíncrono com o ARM11.
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)
 

@@ -17,16 +17,14 @@
  */
 
 /*
- * SWI trap handler for the hardware probe (Marco 2b).
+ * SWI trap handler for probe 3 (installed at fixed GBA address 0x0800F000 by
+ * the linker; the firmware writes this address into a7_vector[7] and puts
+ * "ldr pc, [pc, #0x0C]" into a7_vector[2] via PXI).
  *
- * The persistent vector overlay keeps the SWI vector at 0x08 pointing to
- * "ldr pc, [pc, #0x0C]" which loads the word at slot 0x1C (FIQ slot). The ARM9
- * writes swiTrapHandler there via PROBE_CMD_SET_SWI.
- *
- * On entry (SVC mode, ARM state):
- *   - SWIs with imm < 0x80 are real BIOS SWIs: restore scratch registers and
- *     jump to the BIOS SWI handler at 0x140 without touching LR/SPSR.
- *   - SWIs with imm >= 0x80 are our traps:
+ * Entry: SVC mode, ARM state.
+ *   - SWI imm < 0x80: BIOS SWI. Restore scratch registers and jump to the BIOS
+ *     SWI handler at 0x140 without touching LR/SPSR.
+ *   - SWI imm >= 0x80: our trap:
  *       imm 0x80 -> r0 += 0x100
  *       imm 0x81 -> r0 += 0x200
  *       other    -> r0 += 0x1000
@@ -87,8 +85,10 @@ swiTrapHandler:
 .ltorg
 
 @ ---------------------------------------------------------------------------
-@ Funcoes auxiliares para chamar SWIs customizados a partir do C.
+@ Funcoes auxiliares para chamar SWIs a partir do C (Thumb e ARM).
 @ ---------------------------------------------------------------------------
+.section .text.swi_helpers, "ax", %progbits
+
 .thumb
 .align 1
 .thumb_func
@@ -119,4 +119,11 @@ armSwi80:
 .type armSwi81, %function
 armSwi81:
 	swi 0x81
+	bx  lr
+
+.align 2
+.global armCpuSet
+.type armCpuSet, %function
+armCpuSet:
+	swi 0x0B                   @ CpuSet real da BIOS chamado do ARM
 	bx  lr

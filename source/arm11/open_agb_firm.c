@@ -37,6 +37,8 @@
 #include "arm11/oaf_video.h"
 #include "arm11/oaf_link.h"
 #include "arm11/drivers/lgy11.h"
+#include "drivers/pxi.h"
+#include "ipc_handler.h"
 #include "kernel.h"
 #include "kevent.h"
 
@@ -75,6 +77,18 @@ static u32 fixRomPadding(const u32 romFileSize)
 
 	// We don't return the mirrored size because the db hashes are over unmirrored dumps.
 	return romSize;
+}
+
+// Procura no ROM carregado o descritor "OAFLSWH1" + handler do swi_probe.
+static u32 findSwiHookHandler(const u32 *const rom, const u32 size)
+{
+	const u32 words = size / 4u;
+	for(u32 i = 0; i + 2u < words; i++)
+	{
+		if(rom[i] == 0x4C46414Fu && rom[i + 1u] == 0x31485753u)
+			return rom[i + 2u];
+	}
+	return 0;
 }
 
 static Result loadGbaRom(const char *const path, u32 *const romSizeOut)
@@ -303,6 +317,10 @@ Result oafInitAndRun(void)
 			res = loadGbaRom(filePath, &romSize);
 			if(res != RES_OK) break;
 
+			// Probe 3: se o ROM contiver o descritor OAFLSWH1 (swi_probe),
+			// guarda o endereco do handler para instalar o hook SWI via PXI.
+			const u32 swiHookAddr = findSwiHookHandler((const u32*)LGY_ROM_LOC, romSize);
+
 			// Load the per-game config.
 			rom2GameCfgPath(filePath);
 			res = parseOafConfig(filePath, &g_oafConfig, false);
@@ -346,6 +364,12 @@ Result oafInitAndRun(void)
 				// Sync LgyCap start with LCD VBlank.
 				GFX_waitForVBlank0();
 				LGY11_switchMode();
+
+				// Probe 3: instala o hook SWI via PXI (ARM11 -> ARM9 escreve a7_vector).
+				if(swiHookAddr != 0u)
+				{
+					PXI_sendCmd(IPC_CMD9_SET_GBA_SWI_HOOK, (u32*)&swiHookAddr, 1);
+				}
 			}
 		} while(0);
 	}
