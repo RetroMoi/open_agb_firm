@@ -28,6 +28,8 @@
  *       imm 0x80 -> r0 += 0x100
  *       imm 0x81 -> r0 += 0x200
  *       other    -> r0 += 0x1000
+ *     (Thumb: imm = bits 0-7 do SWI; ARM: imm = bits 16-23 do SWI,
+ *     conforme a ABI ARM/GBA usada pela BIOS.)
  *     All other registers and the caller flags (SPSR) are preserved.
  */
 
@@ -54,9 +56,12 @@ swiTrapHandler:
 	b    .Lswi_check
 
 .Lswi_arm:
-	@ ARM: SWI fica em LR - 4; imediato = low 24 bits.
+	@ ARM: SWI fica em LR - 4; a ABI ARM/GBA guarda o numero nos bits
+	@ 16-23 do imediato de 24 bits (ex.: swi 0x0B0000 = SWI 0x0B;
+	@ swi 0x0B colocaria 0x0B nos bits 0-7 -> numero 0x00 = SoftReset!).
 	ldr  r2, [lr, #-4]
-	bic  r2, r2, #0xFF000000
+	mov  r2, r2, lsr #16
+	and  r2, r2, #0xFF
 
 .Lswi_check:
 	cmp  r2, #0x80
@@ -111,19 +116,19 @@ thumbSwi81:
 .global armSwi80
 .type armSwi80, %function
 armSwi80:
-	swi 0x80
+	swi 0x800000               @ numero 0x80 nos bits 16-23 (ABI ARM/GBA)
 	bx  lr
 
 .align 2
 .global armSwi81
 .type armSwi81, %function
 armSwi81:
-	swi 0x81
+	swi 0x810000               @ numero 0x81 nos bits 16-23 (ABI ARM/GBA)
 	bx  lr
 
 .align 2
 .global armCpuSet
 .type armCpuSet, %function
 armCpuSet:
-	swi 0x0B                   @ CpuSet real da BIOS chamado do ARM
+	swi 0x0B0000               @ CpuSet real da BIOS (numero 0x0B nos bits 16-23)
 	bx  lr

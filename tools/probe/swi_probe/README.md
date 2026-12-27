@@ -24,6 +24,13 @@ SWI **via PXI direto (ARM11 → ARM9, sem mailbox)** e o trap de SWI:
    - SWIs customizados do Thumb e do ARM:
      `0x80` → `r0 += 0x100`; `0x81` → `r0 += 0x200`; demais `>= 0x80` →
      `r0 += 0x1000`.
+   - Codificação do número do SWI (ABI ARM/GBA): no Thumb são os bits 0-7 do
+     opcode (`swi #0x80` → `0xDF80`); no ARM são os bits **16-23** do imediato
+     de 24 bits (`swi 0x800000` → `0xEF800000`). Cuidado: `swi 0x0B` em ARM
+     gera `0xEF00000B`, cujo número é `0x00` (SoftReset), não `0x0B`! O
+     `swiTrapHandler` extrai o número conforme o estado do chamador (SPSR.T):
+     Thumb `(SWI >> 0) & 0xFF`; ARM `(SWI >> 16) & 0xFF`; e os helpers
+     `armSwi80/armSwi81/armCpuSet` usam `swi 0x800000/0x810000/0x0B0000`.
 
 Resultado em SRAM (`0x0E000000`, `SwiProbeResult`, 64 bytes, magic `SWIP`
 `0x50495753`, version 3, checksum FNV-1a) e resumo na tela; o open_agb_firm
@@ -87,3 +94,10 @@ Se travar/crashar, anote em qual etapa (tela `running...` ou ponto específico)
   do GBA em modo GBA). Não usar com o firmware atual.
 - v3 (atual): hook SWI via PXI direto + descritor `OAFLSWH1`; resultado
   64 bytes (`SwiProbeResult`, version 3).
+  - Correção (build de 11:37, 56748 bytes): a primeira versão v3 codificava
+    os SWIs ARM como `swi 0x0B`/`swi 0x80`/`swi 0x81`, colocando o número nos
+    bits 0-7; a BIOS lê os bits 16-23 em modo ARM, então `swi 0x0B` virava
+    SWI `0x00` (SoftReset) e o teste entrava em loop de reboot (tela
+    alternando entre "1 vblank (thumb)" e "4 cpuset (ARM)"). Corrigido no
+    `swi_handler.s` (`swi 0x0B0000`, `swi 0x800000`, `swi 0x810000` e
+    decodificação ARM por `lsr #16`).

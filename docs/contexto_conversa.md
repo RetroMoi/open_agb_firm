@@ -416,16 +416,18 @@ lógica de rede.
         descRef = &g_swiHookDesc; (void)descRef->magic0;`). Verificado com
         `nm`/busca na ROM: `OAFLSWH1` presente, ponteiro do handler no offset
         `0x7c4c` = `0x08000530`.
-      - **ROM v3** (`tools/probe/swi_probe`, `swi_probe.gba` 56740 bytes, 11:22):
+      - **ROM v3** (`tools/probe/swi_probe`, `swi_probe.gba` 56748 bytes, 11:37;
+        descritor em `0x7c4c`, handler `0x08000530`):
         `source/swi_handler.s` com `swiTrapHandler` ARM (push r1/r2/r3/r12;
         lê SPSR p/ detectar Thumb; Thumb: `ldrh [lr&~1 - 2] & 0xFF`; ARM: `ldr
-        [lr-4] & 0x00FFFFFF`; `imm < 0x80` → restaura e salta para `0x140`;
-        `0x80` → `r0 += 0x100`; `0x81` → `r0 += 0x200`; outros → `r0 += 0x1000`;
-        retorno `movs pc, lr`) + helpers `thumbSwi80/81`, `armSwi80/81`,
-        `armCpuSet`. `main.c` testa: 1) VBlankIntrWait Thumb (3 frames, 700k–980k
-        ticks), 2) CpuSet Thumb, 3) CpuFastSet Thumb, 4) CpuSet via ARM
-        (`armCpuSet` SWI 0x0B), 5) custom Thumb 80/81 (in 0x1000 → out 0x1100/
-        0x1200) e ARM 80/81 (in 0x2000 → out 0x2100/0x2200); grava
+        [lr-4]`, `lsr #16`, `& 0xFF`; `imm < 0x80` → restaura e salta para
+        `0x140`; `0x80` → `r0 += 0x100`; `0x81` → `r0 += 0x200`; outros →
+        `r0 += 0x1000`; retorno `movs pc, lr`) + helpers `thumbSwi80/81`,
+        `armSwi80/81` (`swi 0x800000`/`0x810000`), `armCpuSet` (`swi
+        0x0B0000`). `main.c` testa: 1) VBlankIntrWait Thumb (3 frames,
+        700k–980k ticks), 2) CpuSet Thumb, 3) CpuFastSet Thumb, 4) CpuSet via
+        ARM (`armCpuSet` SWI 0x0B), 5) custom Thumb 80/81 (in 0x1000 → out
+        0x1100/0x1200) e ARM 80/81 (in 0x2000 → out 0x2100/0x2200); grava
         `SwiProbeResult` v3 (64 bytes, magic "SWIP", version 3, FNV-1a) na SRAM
         e mostra `SWI PROBE v3` com `bios vb/cs/cf/ac`, `vb ticks`, `t80/t81`,
         `a80/a81`, `sram=OK DONE`. `tools/probe/read_swi_sav.py` atualizado
@@ -433,6 +435,21 @@ lógica de rede.
         slot do FIQ — aceitável no probe pois libgba usa IRQ; no shim real
         preferir `a7_vector[2] = b <handler>` (branch ARM de 24 bits alcança
         0x08000000) para não sobrescrever o FIQ).
+      - **BUG encontrado no 1º teste em hardware (2026-12-27, rodada 1 do
+        probe 3)**: a tela alternava rapidamente entre "1 vblank (thumb)" e
+        "4 cpuset (ARM)" (loop de reboot do ROM). Causa: em ARM a ABI do GBA
+        guarda o número do SWI nos **bits 16-23** do imediato de 24 bits; o
+        handler versão 11:22 lia os bits 0-23/0-7, e os helpers ARM usavam
+        `swi 0x0B`/`swi 0x80`/`swi 0x81` (= imediato nos bits 0-7). Assim
+        `swi 0x0B` virava número `0x00` = SoftReset (a BIOS lê os bits 16-23),
+        reiniciando o ROM; o loop provou que o hook via PXI funciona e que o
+        forwarding Thumb→0x140 funciona (stage 1 esperou ~3 frames, stages 2-3
+        passaram). **Corrigido às 11:37**: handler ARM passa a fazer `lsr #16;
+        and #0xFF`; helpers ARM viram `swi 0x800000`, `swi 0x810000`,
+        `swi 0x0B0000` (`armSwi80 = 0xEF800000`, `armSwi81 = 0xEF810000`,
+        `armCpuSet = 0xEF0B0000`). Firmware não mudou (11:23, 124928 bytes).
+        **Aguardando novo teste do usuário só com o novo `swi_probe.gba`
+        (56748 bytes, 11:37).**
       - **Firmware** `open_agb_firm.firm` 124928 bytes (11:23) com overlay +
         probe 3. Depois: shim RFU no ARM7 usando o canal KEYCNT para tráfego
         assíncrono com o ARM11.
@@ -447,16 +464,16 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Próximo passo prático (aguardando usuário): copiar o firmware de 11:23
-(`open_agb_firm.firm`, 124928 bytes) e `tools/probe/swi_probe/swi_probe.gba`
-(56740 bytes, 11:22) para o SD (backup do firmware anterior); `linkChannel`
-pode ficar `true` ou `false` (probe 3 não depende do canal); rodar
-`swi_probe.gba`, conferir a tela `SWI PROBE v3` (`bios vb=1 cs=1 cf=1 ac=1`,
-`t80 1000>1100 t81 1000>1200`, `a80 2000>2100 a81 2000>2200`, `sram=OK DONE`),
-pressionar POWER e enviar `swi_probe.sav` + foto. Em seguida: iniciar o shim
-RFU real no ARM7 (SWI trap + shadow SIOCNT/RCNT/SIODATA32 + SIO dummy + modelo
-gpSP `rfu.c` + cave na FCRAM) usando o canal KEYCNT (`link_proto.h`/linkChannel)
-para o tráfego assíncrono com o ARM11.
+Próximo passo prático (aguardando usuário): copiar apenas o novo
+`tools/probe/swi_probe/swi_probe.gba` (56748 bytes, 11:37 — corrigido o
+encoding ARM dos SWIs; o firmware de 11:23 é o mesmo, 124928 bytes) para o SD;
+`linkChannel` pode ficar `true` ou `false`; rodar `swi_probe.gba`, conferir a
+tela `SWI PROBE v3` (`bios vb=1 cs=1 cf=1 ac=1`, `t80 1000>1100 t81
+1000>1200`, `a80 2000>2100 a81 2000>2200`, `sram=OK DONE`), pressionar POWER e
+enviar `swi_probe.sav` + foto. Em seguida: iniciar o shim RFU real no ARM7 (SWI
+trap + shadow SIOCNT/RCNT/SIODATA32 + SIO dummy + modelo gpSP `rfu.c` + cave na
+FCRAM) usando o canal KEYCNT (`link_proto.h`/linkChannel) para o tráfego
+assíncrono com o ARM11.
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)
 
