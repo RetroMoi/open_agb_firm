@@ -302,51 +302,73 @@ lógica de rede.
       interno; RCNT/SIOCNT virtuais podem seguir o modelo acima; IRQ serial
       entrega de verdade.
   - **Marco 2b (probe 2: overlay persistente + vetor SWI + mailbox ARM9↔EWRAM)
-    — implementado e compilado em 2026-12-27 (aguardando teste no hardware)**:
-    - Ferramentas de build no WSL: `dma330as` e `ctr_firm_builder` clonados/
-      compilados em `/opt` e instalados em `/usr/local/bin`; build do firmware
-      OK (`wsl_build_oaf.sh` → `open_agb_firm.firm` ~125 KB).
-    - Fork do submódulo criado: `RetroMoi/libn3ds`, branch
-      **`oaf-wireless-probe`** (commit `5dd008c` sobre `ccbb6a9`):
-      - `source/arm9/lgy7_code.s`: overlay persistente (8 vetores da BIOS estilo
-        dleicht; slot 0x0C-0x14 STOP trampoline; stub `_gba_boot` mantém overlay
-        com POSTFLG=1, sem escrever 0x04700000); removido `_gba_boot_swi_a9_addr`.
-      - `source/arm9/drivers/lgy9.c`: `setupBiosOverlay()` estilo dleicht (copia
-        overlay; se directBoot instala stub via slot0=`ldr pc,[pc,#0x14]` e
-        slot7=`0x03007E00`; se !directBoot deixa reset vector da BIOS).
-      - `include/ipc_handler.h`/`source/arm9/ipc_handler.c`: novo
-        `IPC_CMD9_PROBE_ARM` que chama `arm9ProbeArm()` (main.c).
-      - `.gitmodules` do superprojeto aponta `libraries/libn3ds` para
-        `https://github.com/RetroMoi/libn3ds.git`; submódulo local com origin=
-        fork e upstream=profi200.
-    - `include/probe_mb.h`: mailbox 64 bytes em EWRAM topo GBA `0x0203F000` /
-      ARM9 `0x080FF000` (linha req 0..31, linha resp 32..63; magic "MBP1");
-      comandos PING, SET_SWI, CLR_SWI, GET_VECT, STATS.
-    - `source/arm9/main.c`: serviço que só é armado após `LGY11_switchMode()`
-      (ARM11 envia `IPC_CMD9_PROBE_ARM` em `open_agb_firm.c`); faz
-      `invalidateDCacheRange(mb,32)` para ler requests e `flushDCacheRange(
-      &ackSeq,32)` para publicar respostas. SET_SWI escreve `a7_vector[0]=
-      0xEA000018`, `[7]=handler`, `[2]=0xE59FF00C` (ldr pc,[pc,#0x0C]).
-    - `tools/probe/swi_probe/`: ROM `swi_probe.gba` (57 KB, game code SIOS) +
-      `source/swi_handler.s` (handler ARM: SWI imm<0x80 → salta para 0x140;
-      imm 0x80/0x81 → r0+=0x100/0x200; demais >=0x80 → r0+=0x1000; retorna com
-      `movs pc, lr`; helpers thumbSwi80/81 e armSwi80/81) + README.
-      Testa: BIOS SWIs antes (VBlankIntrWait/CpuSet/CpuFastSet), 32 PINGs no
-      mailbox, SET_SWI, SWIs custom Thumb e ARM, BIOS SWIs depois, CLR_SWI;
-      grava `SwiProbeResult` (124 bytes, magic "SWIP") na SRAM.
-    - `tools/probe/read_swi_sav.py`: parser do `swi_probe.sav` com checks.
-    - Artefatos prontos para teste: `C:\Users\santa\open_agb_firm\open_agb_firm.firm`
-      e `C:\Users\santa\open_agb_firm\tools\probe\swi_probe\swi_probe.gba`.
-    - Instruções: backup do `open_agb_firm.firm` atual no SD; copiar novo firm
-      para o mesmo lugar (ex.: `/luma/payloads/open_agb_firm.firm`), copiar
-      `swi_probe.gba`, rodar no open_agb_firm, esperar `sram=OK DONE`, POWER,
-      copiar `/3ds/open_agb_firm/saves/swi_probe.sav`, rodar
-      `py -3 tools/probe/read_swi_sav.py CAMINHO/swi_probe.sav`.
-    - **Aguardando resultado do usuário no hardware.** Se travar: anotar etapa
-      (BIOS antes, PINGs, SET_SWI, SWIs custom, BIOS depois, CLR_SWI).
-  - Depois: montar segundo probe para overlay persistente + vetor SWI em runtime
-    e acesso ARM9↔EWRAM (exige compilar open_agb_firm modificado no WSL; falta
-    verificar dependências do Makefile: firm_builder/firmtool, dma330as).
+    — em andamento; 2 rodadas de teste no hardware, depuração ativa (2026-12-27)**:
+    - Build no WSL: `dma330as` + `ctr_firm_builder` compilados/instalados em
+      `/usr/local/bin`; `wsl_build_oaf.sh` gera `open_agb_firm.firm` (~125 KB).
+      Submódulo forkado em `RetroMoi/libn3ds` branch **`oaf-wireless-probe`**:
+      `5dd008c` (overlay persistente + PROBE_ARM) e `be0b596` (PROBE_QUERY).
+      `.gitmodules` do superprojeto aponta `libraries/libn3ds` para o fork.
+      Superprojeto branch `wireless-adapter`: commits recentes `54b98fa`,
+      `7ee66da`, `5b77d14`.
+    - Overlay persistente (`lgy7_code.s`/`lgy9.c` estilo dleicht): **validado em
+      hardware** — BIOS SWIs (`VBlankIntrWait`, `CpuSet`, `CpuFastSet`) funcionam
+      com overlay ativo (bios1 vb=1 cs=1 cf=1 no teste v2; VBlank medido em
+      842697 ticks ≈ 3 frames).
+    - `include/probe_mb.h`: mailbox 64 bytes (linha req 0..31, resp 32..63) em
+      EWRAM topo GBA `0x0203F000` / ARM9 `0x080FF000`, magic "MBP1"; heartbeat
+      `0x0203F800` / `0x080FF800`; comandos PING, SET_SWI, CLR_SWI, GET_VECT, STATS.
+    - `source/arm9/main.c`: armado por `IPC_CMD9_PROBE_ARM` (ARM11 envia logo
+      após `LGY11_switchMode()`); remapeia MPU região 3 (antes VRAM, não usada
+      pelo ARM9) para a página 0x080FF000 como uncached/non-buffered,
+      descartando antes linhas de cache antigas; loop de polling + heartbeat;
+      `arm9ProbeQuery(out[8])` via `IPC_CMD9_PROBE_QUERY` (recvBuf) devolve
+      [armed, count, hbCount, magic, reqSeq, hb, iwramMarker, ackSeq].
+      SET_SWI escreve `a7_vector[0]=0xEA000018`, `[7]=handler`,
+      `[2]=0xE59FF00C` (`ldr pc,[pc,#0x0C]`); CLR_SWI restaura `[2]=0xEA00004C`
+      e `[7]=0xE59FD1A0`.
+    - `source/arm11/open_agb_firm.c`: `oafUpdate()` a cada 32 frames chama
+      `IPC_CMD9_PROBE_QUERY` e imprime na tela de baixo (ee_printf):
+      `PROBE Q f=... / armed=... cnt=... hb=... / magic=... seq=... ack=... /
+      hb40=... iwram=...`.
+    - `tools/probe/swi_probe/` (ROM v2, `SwiProbeResult` 132 bytes, magic
+      "SWIP"): etapas com marcador na linha 5; testes BIOS antes, PINGs,
+      SET_SWI, SWIs custom Thumb/ARM (helpers em `source/swi_handler.s`: handler
+      ARM com imm<0x80 → salta para 0x140; 0x80 → r0+=0x100; 0x81 → r0+=0x200;
+      outros >=0x80 → r0+=0x1000; retorno `movs pc, lr`), BIOS depois, CLR_SWI;
+      escreve marcador IWRAM `DEADC0DE` em 0x03007C00 (ARM9 lê em 0x080BFC00).
+    - `tools/probe/read_swi_sav.py`: parser v2 (v1 não é mais aceito), checks de
+      heartbeat, mailbox, BIOS, vetor, SWIs, etc.
+    - **Teste no hardware — rodada 1 (ROM v1 sem etapas)**: travou em
+      "running..."; `.sav` mostrou VBlankIntrWait ticks=574986 (funcionou; 1a
+      chamada imediata), CpuSet/CpuFastSet OK, mailbox FAIL 0/32 com
+      avg≈86.026.206 ciclos/PING (timeout 2M loops; loop do ARM9 martelando o
+      barramento; ~2 min até o resumo).
+    - **Teste no hardware — rodada 2 (ROM v2 com etapas, MPU uncached, heartbeat,
+      timeout 150k)**: `.sav` checksum OK; `bios1 vb=1 cs=1 cf=1`; mailbox FAIL
+      0/32; `hb 0>0`; avg≈6.452.127 ciclos/PING (~12 s no total);
+      `vblank_before_ticks=842697`; testes de SWI pulados (mb_ready=0).
+      Interpretação: latência caiu 13× ao remover invalidate (algo de cache/MPU
+      mudou), mas o ARM9 ainda não vê o magic e o heartbeat do ARM9 não aparece
+      no GBA — ou o loop do ARM9 não está rodando, ou as janelas ARM9↔EWRAM/IWRAM
+      não estão nos endereços assumidos, ou a MPU não tornou a página uncached.
+    - **Estado atual (superprojeto commit `5b77d14`; libn3ds `be0b596`)**:
+      adicionada consulta `IPC_CMD9_PROBE_QUERY` + prints na tela de baixo; ROM
+      v2 com marcador IWRAM; artefatos recompilados em 10:58:
+      `C:\Users\santa\open_agb_firm\open_agb_firm.firm` (125440 bytes) e
+      `C:\Users\santa\open_agb_firm\tools\probe\swi_probe\swi_probe.gba`
+      (57596 bytes). **Aguardando o usuário rodar e enviar foto da tela de baixo
+      (PROBE Q) + `swi_probe.sav`.**
+      O que olhar: `armed` (flag g_probeArmed), `cnt` (requests processados),
+      `hb` (iterações do loop do ARM9), `magic` (leitura ARM9 em 0x080FF000;
+      esperado 3142504D), `seq`/`ack`, `hb40` (leitura ARM9 em 0x080FF800),
+      `iwram` (leitura ARM9 em 0x080BFC00; esperado DEADC0DE).
+      Diagnóstico: armed=0 → PROBE_ARM não chega/arma; armed=1 e hb cresce mas
+      magic/iwram=0 → janelas não mapeadas nesses endereços (ou MPU/cache não
+      aplicou); magic=3142504D mas ack não acompanha → problema na volta.
+    - Obs.: `open_agb_firm.firm` experimental deve ser substituído no SD com
+      backup do original; save do probe em `/3ds/open_agb_firm/saves/swi_probe.sav`
+      (game code SIOS, SRAM 256k). Para pegar o `.sav`: após `DONE`, foto da tela
+      de baixo ANTES de pressionar POWER; depois POWER e copiar o `.sav`.
 - Marco 3: shim ARM7 mínimo (handler SWI, shadow SIOCNT/RCNT/SIODATA32, SIO dummy,
   instalação pelo ARM9/ARM11 + cave).
 - Marco 4: porte do modelo RFU do gpSP + mailbox/relay ARM9/ARM11 + UI.
@@ -354,10 +376,12 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Última pergunta respondida pelo usuário: "agora vamos seguir o plano" → segui
-para o Marco 1 (scanner). Próximo passo prático: validar o scanner em código GBA
-real (precisa instalar devkitARM ou obter ROM homebrew/decomp) e/ou partir para o
-Marco 2 (probe de hardware).
+Próximo passo prático (aguardando usuário): rodar no 3DS o build de 10:58
+(`open_agb_firm.firm` 125440 bytes + `swi_probe.gba` 57596 bytes), tirar foto da
+tela de baixo com as linhas `PROBE Q ...` antes de pressionar POWER e enviar o
+`swi_probe.sav` (ou saída do `read_swi_sav.py`). Com `armed/cnt/hb/magic/iwram`
+em mãos, decidir se o problema é o PROBE_ARM, o mapeamento das janelas GBA no
+ARM9, a MPU/cache ou a volta da resposta.
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)
 
@@ -366,15 +390,16 @@ Marco 2 (probe de hardware).
   `LinkWireless_demo.gba`, `LinkWireless_prof_code_rom.gba`,
   `LinkWireless_prof_code_iwram.gba`, `LinkCable_basic.gba`,
   `LinkUniversal_full.gba`.
-- Resultado do scanner (ARM+Thumb):
-  - LinkRawWireless_demo: 127 sites (0 ARM/127 Thumb) — `0x128` 94, `0x134` 15,
-    `0x120` 10, `0x12A` 8.
-  - LinkCable_basic: 28 Thumb — `0x128` 15, `0x12A` 6, `0x134` 4, `0x120/122/126` 1
-    cada; `--arm-only` = 0.
-  - LinkWireless_demo: 444 (49 ARM/395 Thumb) — `0x128` 355, `0x120` 37, `0x12A`
-    36, `0x134` 16.
-  - LinkWireless_prof_code_rom: 250 Thumb; `_iwram`: 469 (48 ARM/421 Thumb);
-    LinkUniversal_full: 458 (49 ARM/409 Thumb).
+- Resultado do scanner (ARM+Thumb, após correção do alinhamento do literal
+  Thumb; números finais no `tools/sio_trap/README.md`):
+  - LinkRawWireless_demo: 260 (Thumb) — `0x128` 192, `0x12A` 22, `0x120` 22,
+    `0x134` 24.
+  - LinkCable_basic: 49 — `0x128` 24, `0x134` 12, `0x12A` 9, `0x120/122/124/126`
+    1 cada.
+  - LinkWireless_demo: 824 (49 ARM / 775 Thumb) — `0x128` 635, `0x12A` 75,
+    `0x120` 74, `0x134` 40.
+  - LinkWireless_prof_code_rom: 461 Thumb; `_iwram`: 868 (48 ARM / 820 Thumb);
+    LinkUniversal_full: 836 (49 ARM / 787 Thumb); sio_probe.gba: 30.
 - Distribuição de registradores/larguras coerente com a biblioteca; instruções ARM
   reais e repetidas (ex.: `0xE1D322B8` = `LDRH r2,[r3,#0x28]`). Muitos sites por
   causa de inlining (biblioteca header-only).
