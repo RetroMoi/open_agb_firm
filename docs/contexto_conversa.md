@@ -27,7 +27,9 @@
   - Upstream: `https://github.com/profi200/open_agb_firm` = remote **`upstream`**.
   - Branch de trabalho atual: **`wireless-adapter`**, criada a partir da branch
     do fork **`wireless-link-channel`** (commit `6e728b0` "Add experimental GBA
-    <-> ARM11 channel", base upstream `401c3df`).
+    <-> ARM11 channel", base upstream `401c3df`). Publicada no fork como
+    `origin/wireless-adapter` (commit inicial `4e33c1c` = docs + scanner +
+    probe; tracking configurado com `git push -u`).
   - O fork também tem `master` em `401c3df` (igual ao upstream).
   - Submódulos inicializados: `libraries/libn3ds` (`ccbb6a9`), `libraries/inih`,
     `tools/lgyFbScaler/lodepng`, e `libn3ds/libraries/fatfs`.
