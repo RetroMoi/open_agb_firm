@@ -37,6 +37,8 @@
 #include "arm11/oaf_video.h"
 #include "arm11/oaf_link.h"
 #include "arm11/drivers/lgy11.h"
+#include "drivers/pxi.h"
+#include "ipc_handler.h"
 #include "kernel.h"
 #include "kevent.h"
 
@@ -346,6 +348,10 @@ Result oafInitAndRun(void)
 				// Sync LgyCap start with LCD VBlank.
 				GFX_waitForVBlank0();
 				LGY11_switchMode();
+
+				// Experimental HW probe: arm the ARM9 mailbox service now that
+				// GBA mode is active (upper AHB RAM is the GBA EWRAM window).
+				PXI_sendCmd(IPC_CMD9_PROBE_ARM, NULL, 0);
 			}
 		} while(0);
 	}

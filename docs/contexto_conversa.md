@@ -301,12 +301,49 @@ lógica de rede.
       clock interno, mesmo modo/baud); clock externo precisa ser forçado para
       interno; RCNT/SIOCNT virtuais podem seguir o modelo acima; IRQ serial
       entrega de verdade.
-  - **Próximo (Marco 2b / Marco 3)**: compilar `open_agb_firm` modificado no WSL
-    (precisa `firmtool` via pip ou `firm_builder`/ctr_firm_builder; checar
-    `dma330as`), manter overlay de vetores persistente (estilo fork dleicht),
-    instalar handler SWI de teste e vetor SWI via `a7_vector` em runtime, e
-    testar acesso ARM9↔EWRAM (mailbox/cache) com o GBA rodando. Branch atual já
-    tem o canal KEYCNT (`linkChannel`) como opção de comunicação GBA↔ARM11.
+  - **Marco 2b (probe 2: overlay persistente + vetor SWI + mailbox ARM9↔EWRAM)
+    — implementado e compilado em 2026-12-27 (aguardando teste no hardware)**:
+    - Ferramentas de build no WSL: `dma330as` e `ctr_firm_builder` clonados/
+      compilados em `/opt` e instalados em `/usr/local/bin`; build do firmware
+      OK (`wsl_build_oaf.sh` → `open_agb_firm.firm` ~125 KB).
+    - Fork do submódulo criado: `RetroMoi/libn3ds`, branch
+      **`oaf-wireless-probe`** (commit `5dd008c` sobre `ccbb6a9`):
+      - `source/arm9/lgy7_code.s`: overlay persistente (8 vetores da BIOS estilo
+        dleicht; slot 0x0C-0x14 STOP trampoline; stub `_gba_boot` mantém overlay
+        com POSTFLG=1, sem escrever 0x04700000); removido `_gba_boot_swi_a9_addr`.
+      - `source/arm9/drivers/lgy9.c`: `setupBiosOverlay()` estilo dleicht (copia
+        overlay; se directBoot instala stub via slot0=`ldr pc,[pc,#0x14]` e
+        slot7=`0x03007E00`; se !directBoot deixa reset vector da BIOS).
+      - `include/ipc_handler.h`/`source/arm9/ipc_handler.c`: novo
+        `IPC_CMD9_PROBE_ARM` que chama `arm9ProbeArm()` (main.c).
+      - `.gitmodules` do superprojeto aponta `libraries/libn3ds` para
+        `https://github.com/RetroMoi/libn3ds.git`; submódulo local com origin=
+        fork e upstream=profi200.
+    - `include/probe_mb.h`: mailbox 64 bytes em EWRAM topo GBA `0x0203F000` /
+      ARM9 `0x080FF000` (linha req 0..31, linha resp 32..63; magic "MBP1");
+      comandos PING, SET_SWI, CLR_SWI, GET_VECT, STATS.
+    - `source/arm9/main.c`: serviço que só é armado após `LGY11_switchMode()`
+      (ARM11 envia `IPC_CMD9_PROBE_ARM` em `open_agb_firm.c`); faz
+      `invalidateDCacheRange(mb,32)` para ler requests e `flushDCacheRange(
+      &ackSeq,32)` para publicar respostas. SET_SWI escreve `a7_vector[0]=
+      0xEA000018`, `[7]=handler`, `[2]=0xE59FF00C` (ldr pc,[pc,#0x0C]).
+    - `tools/probe/swi_probe/`: ROM `swi_probe.gba` (57 KB, game code SIOS) +
+      `source/swi_handler.s` (handler ARM: SWI imm<0x80 → salta para 0x140;
+      imm 0x80/0x81 → r0+=0x100/0x200; demais >=0x80 → r0+=0x1000; retorna com
+      `movs pc, lr`; helpers thumbSwi80/81 e armSwi80/81) + README.
+      Testa: BIOS SWIs antes (VBlankIntrWait/CpuSet/CpuFastSet), 32 PINGs no
+      mailbox, SET_SWI, SWIs custom Thumb e ARM, BIOS SWIs depois, CLR_SWI;
+      grava `SwiProbeResult` (124 bytes, magic "SWIP") na SRAM.
+    - `tools/probe/read_swi_sav.py`: parser do `swi_probe.sav` com checks.
+    - Artefatos prontos para teste: `C:\Users\santa\open_agb_firm\open_agb_firm.firm`
+      e `C:\Users\santa\open_agb_firm\tools\probe\swi_probe\swi_probe.gba`.
+    - Instruções: backup do `open_agb_firm.firm` atual no SD; copiar novo firm
+      para o mesmo lugar (ex.: `/luma/payloads/open_agb_firm.firm`), copiar
+      `swi_probe.gba`, rodar no open_agb_firm, esperar `sram=OK DONE`, POWER,
+      copiar `/3ds/open_agb_firm/saves/swi_probe.sav`, rodar
+      `py -3 tools/probe/read_swi_sav.py CAMINHO/swi_probe.sav`.
+    - **Aguardando resultado do usuário no hardware.** Se travar: anotar etapa
+      (BIOS antes, PINGs, SET_SWI, SWIs custom, BIOS depois, CLR_SWI).
   - Depois: montar segundo probe para overlay persistente + vetor SWI em runtime
     e acesso ARM9↔EWRAM (exige compilar open_agb_firm modificado no WSL; falta
     verificar dependências do Makefile: firm_builder/firmtool, dma330as).

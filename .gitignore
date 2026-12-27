@@ -11,5 +11,7 @@
 /tools/link_test/link_test
 /tools/probe/sio_probe/build/
 /tools/probe/sio_probe/sio_probe.*
+/tools/probe/swi_probe/build/
+/tools/probe/swi_probe/swi_probe.*
 /tools/probe/__pycache__/
 /tools/sio_trap/__pycache__/
