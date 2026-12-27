@@ -284,8 +284,29 @@ lógica de rede.
       sequência de reset RFU (RCNT GPIO) + 1a palavra de login funciona.
     - `if=0000` no handler porque o dispatcher do libgba provavelmente já
       reconhece/limpa IF antes de chamar o handler; `n=1` confirma a entrega.
-    - **Falta obter o `sio_probe.sav`** (SD não estava montado no Windows) para
-      ler rx32/rx8, bits de SIOCNT/IF, readbacks GPIO e snapshot multi-play.
+    - **`.sav` lido com sucesso** (`C:\Users\santa\Downloads\sio_probe.sav`,
+      checksum OK; detalhes completos em `tools/probe/sio_probe/RESULTS.md`):
+      - Testes 1–4/6: `rx32=0xFFFFFFFF`, `rx8=0x00FF`, `IF=0x0080`,
+        `SIOCNT final` = config | 0x7 (SI=1), `cycles` 342/2142/162/612/322.
+      - Teste 5 (clock externo): timeout, `SIOCNT` fica `0x5084` (start preso,
+        SI=1), `IF=0`, `rx32=0xDEADBEEF` inalterado; após abortar (escrever
+        `SIOCNT` sem start) fica `0x5004` (start limpo), `IF` continua 0.
+      - Teste 7 (IRQ): `irq_count=1` (ISR rodou e limpou IF; por isso `iflags=0`).
+      - GPIO: entradas leem `1` (pull-up); saídas leem o valor escrito;
+        `SIOCNT.2` espelha o pino SI também em GPIO (`0x80F0`→SIOCNT=0,
+        `0x80FF`→4); sequência de reset RFU ok.
+      - Multi snapshot: `SIOCNT=0x600C` (bit2 child=1, bit3 SD ready=1),
+        `RCNT=0x000F` (pinos em alto).
+    - Conclusões: SIO real serve como timer/IRQ dummy (basta iniciar dummy com
+      clock interno, mesmo modo/baud); clock externo precisa ser forçado para
+      interno; RCNT/SIOCNT virtuais podem seguir o modelo acima; IRQ serial
+      entrega de verdade.
+  - **Próximo (Marco 2b / Marco 3)**: compilar `open_agb_firm` modificado no WSL
+    (precisa `firmtool` via pip ou `firm_builder`/ctr_firm_builder; checar
+    `dma330as`), manter overlay de vetores persistente (estilo fork dleicht),
+    instalar handler SWI de teste e vetor SWI via `a7_vector` em runtime, e
+    testar acesso ARM9↔EWRAM (mailbox/cache) com o GBA rodando. Branch atual já
+    tem o canal KEYCNT (`linkChannel`) como opção de comunicação GBA↔ARM11.
   - Depois: montar segundo probe para overlay persistente + vetor SWI em runtime
     e acesso ARM9↔EWRAM (exige compilar open_agb_firm modificado no WSL; falta
     verificar dependências do Makefile: firm_builder/firmtool, dma330as).
