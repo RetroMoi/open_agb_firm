@@ -36,6 +36,11 @@
 #define PROBE_MB_A9_ADDR    (0x080FF000u)
 #define PROBE_MB_MAGIC      (0x3142504Du) // "MBP1" little-endian.
 
+// Heartbeat escrito pelo ARM9 na mesma pagina do mailbox (para diagnostico:
+// prova que o loop do ARM9 esta rodando e que a janela ARM9->GBA funciona).
+#define PROBE_HB_GBA_ADDR   (0x0203F800u)
+#define PROBE_HB_A9_ADDR    (0x080FF800u)
+
 #define PROBE_STATUS_OK     (0u)
 #define PROBE_STATUS_BADCMD (1u)
 

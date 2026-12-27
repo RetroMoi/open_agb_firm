@@ -20,6 +20,10 @@
 // Runs while GBA mode is active and accesses the GBA EWRAM window at 0x080FF000.
 // Only armed after the GBA mode switch (IPC_CMD9_PROBE_ARM) so the upper AHB RAM
 // (used as ARM9 heap before GBA mode) is not touched while the firmware boots.
+//
+// The mailbox page (0x080FF000..0x080FFFFF) is remapped as uncached/non-buffered
+// through MPU region 3 (which normally covers VRAM, unused by the ARM9). This
+// avoids D-cache coherency problems with the ARM7 and bus-heavy cache invalidation.
 
 #include "types.h"
 #include "mem_map.h"
@@ -34,6 +38,9 @@
 #define GBA_VECTOR_BIOS_FIQ    (0xE59FD1A0u) // ldr pc, [pc, #0x1A0] (BIOS FIQ)
 #define GBA_VECTOR_SWI_HOOK    (0xE59FF00Cu) // ldr pc, [pc, #0x0C] -> slot 0x1C
 
+#define MAILBOX_PAGE_BASE      (0x080FF000u)
+#define MPU_REGION_4KiB        (0b01011u)
+
 static volatile bool g_probeArmed = false;
 static volatile u32 g_probeCount = 0;
 
@@ -43,6 +50,31 @@ static volatile u32 g_probeCount = 0;
 void arm9ProbeArm(void)
 {
 	g_probeArmed = true;
+}
+
+// Remaps MPU region 3 to cover the mailbox page as uncached/non-buffered.
+// Region 3 originally covers VRAM (0x18000000), which the ARM9 does not touch
+// while running the probe. Region 3 has higher priority than region 1 (AHB RAM).
+static void makeMailboxPageUncached(void)
+{
+	// Discard any stale (possibly dirty) D-cache lines for this page from the
+	// pre-GBA-mode ARM9 heap before changing the attributes. Aligned range:
+	// no clean of boundary lines, only invalidation.
+	invalidateDCacheRange((const void*)MAILBOX_PAGE_BASE, 0x1000u);
+
+	const u32 region = MAILBOX_PAGE_BASE | (MPU_REGION_4KiB << 1) | 1u;
+	__asm__ volatile("mcr p15, 0, %0, c6, c3, 0" :: "r"(region) : "memory");
+
+	u32 v;
+	__asm__ volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(v));
+	v &= ~(1u << 3); // Data cacheable: region 3 = no.
+	__asm__ volatile("mcr p15, 0, %0, c2, c0, 0" :: "r"(v) : "memory");
+
+	__asm__ volatile("mrc p15, 0, %0, c3, c0, 0" : "=r"(v));
+	v &= ~(1u << 3); // Write bufferable: region 3 = no.
+	__asm__ volatile("mcr p15, 0, %0, c3, c0, 0" :: "r"(v) : "memory");
+
+	__asm__ volatile("mcr p15, 0, %0, c7, c10, 4" :: "r"(0) : "memory"); // Drain write buffer.
 }
 
 static void handleProbeRequest(ProbeMailbox *const mb)
@@ -113,8 +145,7 @@ static void handleProbeRequest(ProbeMailbox *const mb)
 
 	g_probeCount++;
 
-	// Write the response line and only then ackSeq, then clean+invalidate the
-	// line so ARM7 sees everything in RAM.
+	// The mailbox page is uncached/non-buffered: writes go straight to RAM.
 	mb->status = status;
 	mb->res0   = r0;
 	mb->res1   = r1;
@@ -122,22 +153,24 @@ static void handleProbeRequest(ProbeMailbox *const mb)
 	mb->res3   = r3;
 	__asm__ volatile("" ::: "memory");
 	mb->ackSeq = mb->reqSeq;
-	__asm__ volatile("" ::: "memory");
-	flushDCacheRange((void*)&mb->ackSeq, 32);
 }
 
 int main(void)
 {
 	ProbeMailbox *const mb = (ProbeMailbox*)PROBE_MB_A9_ADDR;
+	volatile u32 *const hb = (volatile u32*)PROBE_HB_A9_ADDR;
 	u32 lastSeq = 0;
+	u32 hbCount = 0;
 
 	while(!g_probeArmed) __wfi();
 
+	makeMailboxPageUncached();
+
 	for(;;)
 	{
-		// Request line is written by ARM7 (no cache). Invalidate our cached
-		// copy before reading it so we never see stale data.
-		invalidateDCacheRange((const void*)mb, 32);
+		// Heartbeat: prova para o GBA que este loop esta rodando e que a
+		// escrita ARM9 -> EWRAM e visivel.
+		if((++hbCount & 0x3Fu) == 0u) *hb = hbCount;
 
 		if(mb->magic == PROBE_MB_MAGIC)
 		{

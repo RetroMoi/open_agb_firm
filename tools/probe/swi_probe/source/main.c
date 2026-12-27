@@ -26,8 +26,8 @@
 __attribute__((used)) static const char kSaveSignature[] = "SRAM_V113";
 
 #define SWI_PROBE_MAGIC   0x50495753u /* "SWIP" little-endian */
-#define SWI_PROBE_VERSION 1u
-#define MB_TIMEOUT_LOOPS  2000000u
+#define SWI_PROBE_VERSION 2u
+#define MB_TIMEOUT_LOOPS  150000u
 
 typedef struct
 {
@@ -57,6 +57,8 @@ typedef struct
 	u32 clr_status;
 	u32 vect_clr_0;
 	u32 vect_clr_1;
+	u32 hb_first;
+	u32 hb_last;
 	u32 checksum;
 } SwiProbeResult;
 
@@ -109,19 +111,31 @@ static u32 mbCall(u32 cmd, u32 a0, u32 a1, u32 a2)
 	return 0xDEAD0001u; /* timeout */
 }
 
+/* Mostra a etapa atual na linha 5 da tela (diagnostico de travamentos). */
+static void stage(const char *const text)
+{
+	iprintf("\x1b[5;0H%-29s", text);
+}
+
 static void testBiosSwi(u32 *const vblankTicks, u32 *const vblankOk,
-                        u32 *const cpusetOk, u32 *const cpufastOk)
+                        u32 *const cpusetOk, u32 *const cpufastOk,
+                        const int after)
 {
 	static u32 src[16];
 	static u32 dst[16];
 
+	stage(after ? "6 vblank after" : "1 vblank before");
+	// A primeira chamada pode retornar imediatamente se a flag do BIOS ja
+	// estiver setada; descarta uma chamada antes de medir 3 frames.
+	VBlankIntrWait();
 	const u32 t0 = timerGet();
 	for(u32 i = 0; i < 3; i++) VBlankIntrWait();
 	const u32 t1 = timerGet();
 	*vblankTicks = t1 - t0;
-	/* 3 frames ~= 3 * 280896 = 842688 ciclos (tolerancia larga). */
-	*vblankOk = (*vblankTicks > 600000u && *vblankTicks < 1100000u) ? 1u : 0u;
+	/* 3 frames = 3 * 280896 = 842688 ciclos (tolerancia de +-15%). */
+	*vblankOk = (*vblankTicks > 700000u && *vblankTicks < 980000u) ? 1u : 0u;
 
+	stage(after ? "7 cpuset after" : "2 cpuset before");
 	for(u32 i = 0; i < 16; i++)
 	{
 		src[i] = 0x12340000u + i * 0x1111u;
@@ -132,11 +146,13 @@ static void testBiosSwi(u32 *const vblankTicks, u32 *const vblankOk,
 	for(u32 i = 0; i < 16; i++) if(dst[i] != src[i]) ok = 0;
 	*cpusetOk = ok;
 
+	stage(after ? "8 cpufast after" : "3 cpufast before");
 	for(u32 i = 0; i < 16; i++) dst[i] = 0;
 	CpuFastSet((const void*)src, (void*)dst, 16u | (1u<<26));
 	ok = 1;
 	for(u32 i = 0; i < 16; i++) if(dst[i] != src[i]) ok = 0;
 	*cpufastOk = ok;
+	stage(after ? "9 bios after ok" : "4 bios before ok");
 }
 
 static u32 calcChecksum(const SwiProbeResult *const r)
@@ -177,11 +193,13 @@ int main(void)
 
 	/* 1. BIOS SWIs antes do hook. */
 	testBiosSwi(&g_res.vblank_before_ticks, &g_res.vblank_before_ok,
-	            &g_res.cpuset_before_ok, &g_res.cpufast_before_ok);
+	            &g_res.cpuset_before_ok, &g_res.cpufast_before_ok, 0);
 
 	/* 2. Mailbox ARM9 <-> EWRAM. */
+	stage("5 ping mailbox");
 	g_mb->magic = PROBE_MB_MAGIC;
 	__asm__ volatile("" ::: "memory");
+	g_res.hb_first = *(volatile u32*)PROBE_HB_GBA_ADDR;
 
 	u32 ok = 0, bad = 0, total = 0, maxT = 0;
 	const u32 pings = 32;
@@ -205,11 +223,13 @@ int main(void)
 	g_res.ping_bad = bad;
 	g_res.ping_cycles_avg = total / pings;
 	g_res.ping_cycles_max = maxT;
+	g_res.hb_last = *(volatile u32*)PROBE_HB_GBA_ADDR;
 	g_res.mb_ready = (bad == 0 && ok == pings) ? 1u : 0u;
 
 	/* 3. Instala hook SWI via ARM9 (se o mailbox respondeu). */
 	if(g_res.mb_ready)
 	{
+		stage("10 set swi");
 		g_res.set_status = mbCall(PROBE_CMD_SET_SWI, (u32)&swiTrapHandler, 0, 0);
 		g_res.vect_set_0 = g_mb->res0;
 		g_res.vect_set_1 = g_mb->res1;
@@ -217,6 +237,7 @@ int main(void)
 		if(g_res.set_status == PROBE_STATUS_OK && g_res.vect_set_0 == 0xE59FF00Cu)
 		{
 			/* 4. SWIs customizados (Thumb e ARM). */
+			stage("11 swis custom");
 			g_res.t80_in = 0x1000u;
 			g_res.t80_out = thumbSwi80(g_res.t80_in);
 			g_res.t81_in = 0x1000u;
@@ -228,13 +249,18 @@ int main(void)
 
 			/* 5. BIOS SWIs depois do hook (encaminhamento para 0x140). */
 			testBiosSwi(&g_res.vblank_after_ticks, &g_res.vblank_after_ok,
-			            &g_res.cpuset_after_ok, &g_res.cpufast_after_ok);
+			            &g_res.cpuset_after_ok, &g_res.cpufast_after_ok, 1);
 
 			/* 6. Limpa o hook. */
+			stage("12 clr swi");
 			g_res.clr_status = mbCall(PROBE_CMD_CLR_SWI, 0, 0, 0);
 			g_res.vect_clr_0 = g_mb->res0;
 			g_res.vect_clr_1 = g_mb->res1;
 		}
+	}
+	else
+	{
+		stage("5b mailbox FAIL");
 	}
 
 	const int sramOk = sramSave();
@@ -261,6 +287,7 @@ int main(void)
 	        (unsigned)g_res.cpufast_after_ok);
 	iprintf("clr=%u vec=%08lX\n",
 	        (unsigned)g_res.clr_status, (unsigned long)g_res.vect_clr_0);
+	iprintf("hb %lu>%lu\n", (unsigned long)g_res.hb_first, (unsigned long)g_res.hb_last);
 	iprintf("sram=%s DONE\n", sramOk ? "OK" : "FAIL");
 
 	while(1) VBlankIntrWait();

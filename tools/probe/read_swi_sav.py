@@ -11,7 +11,7 @@ import struct
 import sys
 
 SWI_PROBE_MAGIC = 0x50495753  # "SWIP"
-SWI_PROBE_VERSION = 1
+SWI_PROBE_VERSION = 2
 
 FIELDS = [
     "magic", "version", "mb_ready", "ping_count", "ping_ok", "ping_bad",
@@ -22,9 +22,10 @@ FIELDS = [
     "a80_in", "a80_out", "a81_in", "a81_out",
     "vblank_after_ticks", "vblank_after_ok", "cpuset_after_ok", "cpufast_after_ok",
     "clr_status", "vect_clr_0", "vect_clr_1",
+    "hb_first", "hb_last",
     "checksum",
 ]
-TOTAL_SIZE = 4 * len(FIELDS)  # 124 bytes
+TOTAL_SIZE = 4 * len(FIELDS)  # 132 bytes
 
 
 def fnv1a_words(data: bytes) -> int:
@@ -62,6 +63,7 @@ def main(argv: list[str]) -> int:
 
     checks = [
         ("checksum", r["checksum_ok"]),
+        ("heartbeat ARM9 ativo (hb mudou)", r["hb_last"] != r["hb_first"]),
         ("mailbox respondeu (mb_ready)", r["mb_ready"] == 1),
         ("pings 32/32", r["ping_ok"] == r["ping_count"] and r["ping_bad"] == 0),
         ("BIOS antes: VBlankIntrWait", r["vblank_before_ok"] == 1),
@@ -95,6 +97,7 @@ def main(argv: list[str]) -> int:
           f"81 {r['a81_in']:04X}->{r['a81_out']:04X}")
     print(f"  VBlankIntrWait: antes={r['vblank_before_ticks']} ticks, "
           f"depois={r['vblank_after_ticks']} ticks (3 frames ~ 842688 ciclos)")
+    print(f"  heartbeat ARM9: antes={r['hb_first']} depois={r['hb_last']}")
     print(f"  set_status={r['set_status']} clr_status={r['clr_status']}")
     return 0
 
