@@ -109,7 +109,8 @@ static u32 setupRfuShim(const u32 *const rom, const u32 size)
 		const u32 romOff     = tableAddr - 0x08000000u;
 		if(tableAddr < 0x08000000u || romOff >= size ||
 		   romOff + sizeof(ShimSiteTable) > size ||
-		   countThumb > SHIM_MAX_SITES || countArm > SHIM_MAX_SITES)
+		   countThumb > SHIM_MAX_SITES || countArm > SHIM_MAX_SITES ||
+		   size > (SHIM_CAVE_BASE - 0x08000000u))
 			return 0;
 
 		const ShimSiteTable *const srcTable =
@@ -120,8 +121,11 @@ static u32 setupRfuShim(const u32 *const rom, const u32 size)
 		   g_shimBlob[1] != 0x41u || g_shimBlob[2] != 0x46u || g_shimBlob[3] != 0x53u)
 			return 0;
 
-		memcpy((void*)SHIM_CAVE_BASE, g_shimBlob, SHIM_BLOB_SIZE);
-		memcpy((void*)SHIM_SITE_TABLE_BASE, srcTable, sizeof(ShimSiteTable));
+		// GBA addresses mapped into the FCRAM window seen by the ARM11 (LGY_ROM_LOC = 0x20000000).
+		u8 *const cave    = (u8*)(uintptr_t)(LGY_ROM_LOC + (SHIM_CAVE_BASE - 0x08000000u));
+		u8 *const siteTbl = (u8*)(uintptr_t)(LGY_ROM_LOC + (SHIM_SITE_TABLE_BASE - 0x08000000u));
+		memcpy(cave, g_shimBlob, SHIM_BLOB_SIZE);
+		memcpy(siteTbl, srcTable, sizeof(ShimSiteTable));
 
 		for(u32 s = 0; s < SHIM_MAX_SITES; s++)
 		{
@@ -146,7 +150,7 @@ static u32 setupRfuShim(const u32 *const rom, const u32 size)
 			}
 		}
 
-		const ShimHeader *const hdr = (const ShimHeader*)SHIM_CAVE_BASE;
+		const ShimHeader *const hdr = (const ShimHeader*)cave;
 		if(hdr->magic != SHIM_MAGIC || hdr->version != SHIM_VERSION) return 0;
 		return hdr->handlerAddr;
 	}

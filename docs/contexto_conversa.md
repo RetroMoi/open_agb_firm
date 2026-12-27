@@ -526,6 +526,19 @@ lógica de rede.
         não executado; reboot/`running...` indica problema ao executar a cave
         `0x09F00000`; bits faltando + valores salvos indicam qual etapa do
         modelo falhou.
+      - **BUG no 1º teste em hardware (2026-12-27, rodada 1 do probe 4)**:
+        `ARM11(0) exception data abort`, `FAR=09F00008`, `DFSR=00000805` (write
+        translation fault), `r0=09F00000 r1=1FF9B204 (g_shimBlob)
+        r2=00002184 (SHIM_BLOB_SIZE)`. Causa: no ARM11 o FCRAM fica em
+        `FCRAM_BASE = 0x20000000` (`LGY_ROM_LOC`), e não em `0x08000000`;
+        `setupRfuShim()` usava os endereços GBA `0x09F00000`/`0x09F08000`
+        direto como ponteiros ARM11 (região não mapeada). **Corrigido às
+        12:57**: `cave = LGY_ROM_LOC + (SHIM_CAVE_BASE - 0x08000000)` e
+        `siteTbl = LGY_ROM_LOC + (SHIM_SITE_TABLE_BASE - 0x08000000)`; guarda
+        extra `size <= SHIM_CAVE_BASE - 0x08000000` (ROMs de 32 MiB ficam sem
+        shim por enquanto). Firmware recompilado: **133.120 bytes (12:57)**;
+        `rfu_probe.gba` não mudou (60.736 bytes, 12:17). **Aguardando novo
+        teste do usuário só com o firmware novo.**
       - **Depois do probe 4**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no
