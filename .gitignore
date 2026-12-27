@@ -9,3 +9,7 @@
 /open_agb_firm*.*
 /gba/linktest/linktest.*
 /tools/link_test/link_test
+/tools/probe/sio_probe/build/
+/tools/probe/sio_probe/sio_probe.*
+/tools/probe/__pycache__/
+/tools/sio_trap/__pycache__/

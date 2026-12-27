@@ -1,0 +1,317 @@
+# Contexto da conversa (handoff / memória de trabalho)
+
+> **Instrução permanente do usuário:** sempre que o uso de tokens do chat estiver
+> próximo do limite, ATUALIZAR este arquivo com o estado mais recente da conversa e
+> **LER este arquivo novamente** antes de continuar. Manter o idioma da conversa:
+> português (Brasil).
+
+Última atualização: 2026-12-27
+
+---
+
+## 1. Objetivo do usuário
+
+1. Clonar `https://github.com/profi200/open_agb_firm` para estudar como implementar
+   a função de **wireless link** nesse app.
+2. Depois, definir o alvo: **simular o GBA Wireless Adapter (AGB-015) de forma
+   geral**, para dar suporte a vários jogos (não apenas um jogo específico).
+3. Agora: salvar o contexto da conversa neste arquivo e, sempre que os tokens
+   estiverem perto do limite, atualizar e reler este arquivo.
+
+## 2. Ambiente e caminhos
+
+- SO: Windows (PowerShell), working dir `C:\Users\santa`.
+- Repositório clonado: `C:\Users\santa\open_agb_firm`
+  - GitHub CLI autenticado como **RetroMoi**; fork do usuário:
+    `https://github.com/RetroMoi/open_agb_firm` = remote **`origin`**.
+  - Upstream: `https://github.com/profi200/open_agb_firm` = remote **`upstream`**.
+  - Branch de trabalho atual: **`wireless-adapter`**, criada a partir da branch
+    do fork **`wireless-link-channel`** (commit `6e728b0` "Add experimental GBA
+    <-> ARM11 channel", base upstream `401c3df`).
+  - O fork também tem `master` em `401c3df` (igual ao upstream).
+  - Submódulos inicializados: `libraries/libn3ds` (`ccbb6a9`), `libraries/inih`,
+    `tools/lgyFbScaler/lodepng`, e `libn3ds/libraries/fatfs`.
+  - Branches locais extras de referência: `dleicht-sleep` (fork dleicht branch
+    sleep), `dleicht`, `fork-master`, `fork-wireless`.
+- Referências clonadas em `C:\Users\santa\references\`:
+  - `gba-link-connection` (afska) — docs e implementação do protocolo RFU/link.
+  - `gba-rfu-docs` (davidgfnet) — engenharia reversa da camada RF do adaptador.
+  - `gpsp` (libretro/gpsp) — implementação completa da emulação do Wireless
+    Adapter: `rfu.c` (~1500 linhas), `serial.c`, `link_sio.c`, `link_bus.h`.
+  - `roms` — ROMs homebrew pré-compiladas (v8.0.5 do gba-link-connection) usadas
+    para validar o scanner (LinkRawWireless_demo, LinkWireless_demo,
+    LinkWireless_prof_code_rom/_iwram, LinkCable_basic, LinkUniversal_full).
+- Toolchain: **devkitARM instalado no WSL Ubuntu 26.04** (`/opt/devkitpro`,
+  grupos `gba-dev` e `3ds-dev`; usar `wsl -d Ubuntu -u root -- bash script.sh`
+  com script em arquivo — cuidado com aspas/`$` no PowerShell). No Windows
+  nativo não há devkitPro; há `py`/`python`, git e WSL (root funciona sem senha).
+  Para compilar: `. /etc/profile.d/devkit-env.sh` + PATH com
+  `$DEVKITARM/bin:$DEVKITPRO/tools/bin` (ver `tools/probe/sio_probe/build_wsl.sh`).
+- Probe de hardware criado em `tools/probe/sio_probe/` (ver seção 5).
+- Documentos criados no repo:
+  - `docs/wireless_link_estudo.md` — estudo inicial (link cable/wireless em geral).
+  - `docs/wireless_adapter_estudo.md` — plano detalhado do Wireless Adapter.
+  - `docs/contexto_conversa.md` — este arquivo.
+- Ferramenta criada (Marco 1): `tools/sio_trap/`
+  - `scan_sio.py` — scanner ARMv4T/Thumb-1 de acessos SIO (CLI: texto/JSON).
+  - `test_scan_sio.py` — 14 testes sintéticos (todos passando).
+  - `README.md` — uso, campos, limitações e próximos passos.
+  - Executar testes: `py -3 tools/sio_trap/test_scan_sio.py`
+  - Executar scanner: `py -3 tools/sio_trap/scan_sio.py ROM.gba [--format json] [--arm-only|--thumb-only]`
+
+## 3. Resumo técnico já levantado
+
+### 3.1 Arquitetura do open_agb_firm
+
+- **ARM11 (2 cores)**: app (file browser, config, IPS/UPS patches, vídeo via
+  LGYFB, input override, áudio CODEC, loop `oafUpdate()`).
+- **ARM9**: fica em modo 3DS; `source/arm9/main.c` é só `while(1) __wfi();`;
+  atende comandos PXI por IRQ (`libraries/libn3ds/source/arm9/ipc_handler.c`):
+  FS, PRNG, RTC, `LGY_prepareGbaMode`, `LGY_setGbaRtc`, `LGY_getGbaRtc`,
+  `LGY_backupGbaSave`. Linker em `0x08000040` (AHB RAM baixo, 1 MiB total).
+- **ARM7**: executa o GBA nativamente (modo legado LGY) com BIOS de GBA em
+  hardware. Boot: overlay de vetores em `ARM7_BOOTCODE` (`a7_vector`/
+  `lgy9->a7_vector`, 0x10018080) + stub `_gba_boot` copiado para `0x3007E00`
+  (`libraries/libn3ds/source/arm9/lgy7_code.s`). O stub original desliga o
+  overlay escrevendo `[0x4700000]=1` e chama SWI 0x01 (RegisterRamReset).
+- Janelas do ARM9 para a memória do GBA em modo GBA (GBATEK):
+  - `0x08080000` ↔ GBA `0x0E000000` save
+  - `0x080A0000` ↔ GBA `0x06000000` VRAM
+  - `0x080B8000` ↔ GBA `0x03000000` IWRAM (32 KiB)
+  - `0x080C0000` ↔ GBA `0x02000000` EWRAM (256 KiB)
+  - AHB RAM é cacheável no MPU do ARM9 (região 1) → precisa invalidate/clean
+    de cache para mailbox compartilhado. Heap do ARM9 não deve usar a metade
+    superior do AHB durante modo GBA.
+- Memória compartilhada ARM9↔ARM11: AXI RAM (`0x1FF80000`, 512 KiB) + PXI
+  (`libraries/libn3ds/source/drivers/pxi.c`; `PXI_sendCmd` síncrono; IRQ PXI).
+- `lgy11` (0x10141100): `pad_sel/pad_val` (override input), `gpio_sel/val`,
+  `sleep`, etc. `CFG11_TWLMODE_HID_IRQ` (0x1014110A) é espelho do KEYCNT do GBA
+  (pode ser abusado como canal ARM7→ARM11 de 16 bits).
+- Sem suporte a link/SIO no código. README lista "GBA serial port (aka Link
+  Cable)" como limitação de hardware.
+- Maintainer (Discussion #100): link cable sobre Wi-Fi não funciona pelo timing;
+  único caminho é patch pesado dos jogos; Wireless Adapter "may work but still
+  requires lots of patching".
+- `libn3ds` Wi-Fi: `libraries/libn3ds/source/arm11/drivers/wifi/wifi.c` só liga o
+  chip e chama `SDIO_init()`; tem `// TODO: WiFi init here.` (sem stack 802.11/
+  IP). Não há driver de IR no libn3ds (só GPIO/I2C/timers).
+
+### 3.2 Descoberta importante (fork dleicht, branch `sleep`)
+
+- Em `profi200/libn3ds@2a9a72b8` (usado pelo fork `dleicht/open_agb_firm`,
+  branch `sleep`), o stub ARM7 **não desliga** o overlay de BIOS; o overlay de
+  32 bytes copia os vetores originais da BIOS e o ARM9 pode **reescrever
+  `a7_vector[0..7]` em runtime** (o fork redireciona o vetor de IRQ para sleep
+  via `LGY_setGbaStopVector`). Isso viabiliza o mecanismo de trap por SWI.
+
+### 3.3 Wireless Adapter (AGB-015) — pontos-chave
+
+- Registradores SIO: `SIOCNT 0x04000128`, `SIODATA32_L/H 0x04000120/22`,
+  `RCNT 0x04000134` (GPIO p/ reset e linhas SI/SO), `SIODATA8 0x0400012A`,
+  IE/IF/IME em `0x04000200/202/208` (IRQ SIO bit 7).
+- Reset via RCNT: `8000 -> 80A0 -> 80A2 -> 80A0`, depois `SIOCNT=5003`
+  (normal 32-bit, 2 MHz, IRQ) e `RCNT=0`.
+- Login "NINTENDO" (troca de ~10 palavras 32-bit com padrão determinístico).
+- Comandos: `0x9966LLCC` + LL palavras de parâmetro → resposta
+  `0x9966rrAA` (AA=CC+0x80) + rr palavras; erro `0x996601EE` + código.
+- Eventos com clock invertido: `0x27` timeout, `0x28` dados disponíveis, `0x29`
+  desconectado.
+- Camada rádio (gpSP `rfu.c`): pacotes `RFU1` com tipos BROADCAST, CONNECT_REQ/
+  ACK/NACK, DISCONNECT, HOST_SEND, CLIENT_SEND, CLIENT_ACK.
+- Jogos compatíveis (~40): Pokémon Emerald/FireRed/LeafGreen, Mario Golf/Tennis
+  Advance Tour, Mega Man Battle Network 5/6, Sonic Advance 3, Classic NES
+  Series, Hamtaro, Boktai 2/3, etc.
+
+### 3.4 Referência de implementação: gpSP (`references/gpsp`)
+
+- `serial.c`: emulação RFU no nível dos registradores SIO:
+  - `write_rcnt` reseta RFU quando `(value & 0x20) && !(oldval & 0x02)`;
+  - `write_siocnt` em normal mode/RFU: se start+clock interno, chama
+    `rfu_transfer(sent)` imediatamente, grava resposta em SIODATA32 e agenda
+    IRQ após `CLOCK_CYC_2MHZ/256KHZ` (x4 se 32-bit); faz lógica de ack SI/SO
+    (bits 2 e 3 do SIOCNT);
+  - `update_serial` chama `rfu_update(cycles)`.
+- `rfu.c`:
+  - globais/estado: `rfu_prev_data`, `rfu_comstate`, `rfu_state`, `rfu_buf`,
+    `rfu_host`, `rfu_client`, `rfu_peer_bcst`;
+  - `rfu_reset()`, `rfu_process_command()`, `rfu_transfer()` (FSM de login e
+    comandos), `rfu_frame_update()`, `rfu_receive()`, `rfu_update(cycles)`
+    (WAITEVENT/WAITRESP e clock invertido);
+  - callbacks de rede: `netpacket_send(client_id, buf, len)` e
+    `netpacket_poll_receive()`; protocolo de rede `NET_RFU_*` com header
+    `0x52465531` ("RFU1");
+  - modelo de filas por cliente e broadcasts com TTL.
+- Licença: GPLv2-or-later (compatível com GPLv3 do open_agb_firm).
+
+### 3.5 Canal GBA↔ARM11 experimental já existente no fork (`wireless-link-channel`, commit `6e728b0`)
+
+- Arquivos adicionados nessa branch: `include/link_proto.h`,
+  `include/arm11/link_channel.h`, `source/arm11/link_channel.c`,
+  `include/arm11/oaf_link.h`, `source/arm11/oaf_link.c`, `gba/linktest/*`,
+  `tools/link_test/*`; config `linkChannel` (advanced, default false; desliga
+  `colorProfile`; roda na core 1 via `__systemBootCore1`; integração em
+  `open_agb_firm.c` em `oafInitAndRun`/`oafUpdate`/`oafFinish`).
+- Fios: ARM7→ARM11 por **KEYCNT bits 0-9** vistos pelo ARM11 em
+  `LGY11 padcnt` (`readKeycnt` com dupla leitura); ARM11→ARM7 por
+  `pad_val` com override total (`pad_sel=LINK_WIRE_MASK`) durante frames.
+  Layout: bits 0-7 data, bit 8 clock, bit 9 active; `LINK_HELLO`/`ACK` (0xA5/0x5A);
+  frames request (`cmd,seq,len,payload,crc16`) e response (`status,len,payload,crc16`),
+  CRC16-CCITT-FALSE (`linkCrc16`), retry idempotente por `seq` (seq 0 = sem cache),
+  comandos `INFO(0x01)`, `ECHO(0x02)`, `STATS(0x03)`.
+- Lado GBA: `gba/linktest/source/link7.c` (`link7Transfer`; salva/restaura KEYCNT;
+  `Link7Result`: OK/NO_ANSWER/TIMEOUT/BAD_CRC/REMOTE_CRC/BAD_CMD).
+- Testes: ROM `gba/linktest` (main.c mede ok/bad/bytesPerSec/maxUs, ghostKeys) e
+  host `tools/link_test` (libmgba; modos clean/skew/noise/stall/late/off; faz
+  `mCoreLoadFile` e roda a FSM real `linkChannelStep`). O commit diz **"Not tested
+  on hardware yet"**. NÃO testamos nem compilamos essa branch ainda após o setup
+  do WSL/devkitARM.
+- Relação com nosso plano do Wireless Adapter: pode servir como transporte
+  GBA↔ARM11 (ou inspirar handshake/CRC/frames), mas durante frames sobrescreve o
+  KEYINPUT (esconde botões do jogo; o teste salva/restaura KEYCNT) e usa a core 1
+  (conflita com `colorProfile`). Para o shim SIO/RFU, o caminho ARM7→ARM9 via
+  EWRAM/AHB continua preferível para baixa latência; o canal KEYCNT pode ser útil
+  para comandos/eventos ou para os testes de hardware (ex.: validar overlay/SWI).
+- Nada desse canal foi alterado/integrado por nós ainda; apenas baseamos a branch
+  `wireless-adapter` nela e adicionamos nossos docs/tools por cima.
+
+## 4. Arquitetura/plano definido (Wireless Adapter genérico)
+
+Objetivo: emular o adaptador de forma **agnóstica de jogo**, sem patch por jogo da
+lógica de rede.
+
+1. **Interceptação genérica via SWI (ARM7)**:
+   - Manter overlay de vetores persistente (como no fork dleicht).
+   - Vetor SWI (slot 2 / 0x08) = `ldr pc, [pc, #0x0C]` (0xE59FF00C) → ponteiro no
+     slot 7 (0x1C, FIQ, não usado por jogos GBA) → handler nosso.
+   - Scanner ARM/Thumb no carregamento do ROM (ARM11, após IPS/UPS) encontra
+     acessos a `0x04000120..0x0400012F` e `0x04000134..0x0400013F` via análise
+     de constantes (literal pools/MOV/ADD/ORR) e troca cada instrução de acesso
+     por `SWI` do mesmo tamanho:
+     - Thumb: `0xDF00|imm8`, imm 0x80..0xFF = ID do site (até 128 sites Thumb);
+     - ARM: `0xEF000000|imm24`, preservando condição; imm >= 0x800000 = ID.
+     - imm < 0x80 (SWIs BIOS 0..0x32) → handler encaminha para BIOS em `0x140`
+       sem alterar registradores/SPSR/LR.
+   - Handler consulta tabela de sites (instrução original + metadados) e emula a
+     instrução (load/store com/sem writeback, halfword/byte/word), retornando com
+     `MOVS PC, LR`.
+   - Código/tabela do shim em **cave na FCRAM** (área de ROM do GBA, ex.: topo
+     `0x09F00000..`); estado mutável/stack em pequena região reservada no topo da
+     EWRAM (~2–4 KiB). `RegisterRamReset` limpa WRAM → reinit preguiçoso por
+     word mágica. Riscos: colisão com heap do jogo; ROMs de 32 MiB sem cave.
+   - Limitações: não cobre DMA/LDM/STM para o bloco SIO (não usados pelo RFU).
+2. **IRQ/timing de SIO**: usar o bloco SIO real do ARM7 como gerador dummy:
+   ao interpretar escrita de start no SIOCNT virtual, o shim inicia uma
+   transferência real com mesmo modo/baud/32-bit e clock interno; o hardware
+   completa (~16 µs @2 MHz / 122 µs @256 kHz), limpa busy e seta IF7; o shim
+   espelha o estado virtual e devolve SIODATA32 virtual nos reads trapados.
+   Para clock externo (Wait/clock invertido), forçar clock interno na dummy.
+   (Confirmar com ROM de probe.)
+3. **Modelo RFU roda no ARM7 (shim)**: portar `rfu.c`/`serial.c` do gpSP,
+   adaptando `read_ioreg/write_ioreg`, `rfu_transfer`, `rfu_update`, `rfu_reset`,
+   callbacks de rede → filas TX/RX no mailbox EWRAM. Rodar no ARM7 evita
+   round-trip por palavra SPI; código compilado Thumb/PIC e embutido no FIRM.
+   Filas podem ser reduzidas (~2–4 KiB de estado).
+4. **ARM9**: relay EWRAM (mailbox do shim) ↔ AXI RAM (ring buffers p/ ARM11),
+   tick de frames (~60 Hz) para `rfu_frame_update`, cache maintenance/MPU
+   uncached, ativação/desativação do link. Continua em modo 3DS com GBA rodando.
+5. **ARM11**: UI/config (ativar wireless link), tabela de peers/node IDs e
+   transporte dos pacotes RFU1:
+   - Dev: bridge em PC via UDP (harness com o mesmo protocolo RFU1) para validar
+     sem rádio.
+   - Local: IR primeiro (linha de visada, baixa latência, driver bit-bang via
+     GPIO_DATA3 + timers), depois Wi-Fi (subprojeto: libn3ds só tem esqueleto do
+     driver SDIO/WiFi).
+   - `client_id` do gpSP vira node ID/entrada da tabela de peers.
+
+## 5. Próximos passos (marcos) e estado atual
+
+- **Marco 1 (scanner estático de SIO em Python) — IMPLEMENTADO e validado em
+  ROMs homebrew reais** (15/15 testes passando). Feito em 2026-12-27:
+  - `tools/sio_trap/scan_sio.py`: varredura linear ARM (palavras) + Thumb
+    (halfwords) com rastreamento de constantes por bloco básico; reconhece
+    literais PC-relativos, `MOV/MVN/ADD/SUB/AND/ORR/EOR/BIC`, índice com shift,
+    writeback pré/pós, `LDRH/STRH/LDRSB/LDRSH` (corrigido bug do bit 22: 1 =
+    imediato, 0 = registrador), `LDR/STR/LDRB/STRB`, SWP; ranges SIO
+    `0x120..0x12F` e `0x134..0x13F` (exclui KEYINPUT/KEYCNT `0x130/0x132`);
+    reset de estado em branch incondicional/BL/BX/POP {pc}/LDM {...,pc}; gera
+    `SioSite` com address/mode/mnemonic/access/size/signed/cond/rd/base_reg/
+    effective_addr/offset/writeback/raw_insn.
+  - **Bug corrigido após validar com objdump**: `LDR Rd,[PC,#imm]` Thumb deve
+    alinhar a base para baixo em 4 bytes — `((addr+4)&~3)+imm*4`; antes estava
+    `&~1`, o que perdia metade dos literais (instruções em addr%4==2). Após a
+    correção os sites quase dobraram nas ROMs reais e o probe passou de 14 para
+    30 sites (coerente com o assembly).
+  - `tools/sio_trap/test_scan_sio.py`: 15 testes (encoders ARM/Thumb próprios,
+    sem toolchain).
+  - `tools/sio_trap/README.md`: uso, campos, validação, limitações.
+  - Contagens atuais (ARM+Thumb): LinkRawWireless_demo 260; LinkCable_basic 49;
+    LinkWireless_demo 824 (49 ARM); LinkWireless_prof_code_rom 461;
+    LinkWireless_prof_code_iwram 868 (48 ARM); LinkUniversal_full 836 (49 ARM);
+    sio_probe.gba 30.
+  - **Ainda falta no Marco 1**: validar em ROMs comerciais; gerar tabela de sites
+    + ROM patchado com SWI (aguarda definição do handler SWI).
+- **Marco 2 (devkitARM + probe de hardware) — EM ANDAMENTO (2026-12-27)**:
+  - devkitARM instalado **dentro do WSL Ubuntu 26.04** (root via `wsl -d Ubuntu
+    -u root`): `devkitpro-pacman` + grupos `gba-dev` e `3ds-dev`; toolchain em
+    `/opt/devkitpro/devkitARM` (arm-none-eabi-gcc 16.1.0), `gbafix` etc em
+    `/opt/devkitpro/tools/bin`. Para usar: `. /etc/profile.d/devkit-env.sh` e
+    adicionar `$DEVKITARM/bin:$DEVKITPRO/tools/bin` ao PATH (ver
+    `tools/probe/sio_probe/build_wsl.sh`; evitar `bash -c` com aspas duplas
+    dentro do PowerShell — usar arquivos `.sh`).
+  - `tools/probe/sio_probe/` criado e compilado: `sio_probe.gba` (57 KB,
+    título SIOPROBE, game code `SIOS`, maker 01; contém "SRAM_V113").
+    Testa: 32-bit/8-bit, 2MHz/256kHz, clock externo (timeout+abort), sequência
+    de reset RFU + 1a palavra de login, leitura/escrita RCNT/GPIO, snapshot
+    multi-play, IRQ serial via handler próprio. Mede ciclos com Timer 2 e salva
+    `ProbeResult` (620 bytes, magic "SIOP", checksum FNV-1a) na SRAM
+    `0x0E000000`; resumo na tela ("DONE - press POWER", `sram=OK`).
+  - `tools/probe/read_sav.py` criado e testado com `.sav` sintético.
+  - Como rodar: copiar `sio_probe.gba` para o SD, abrir no open_agb_firm atual
+    (sem modificações), esperar `DONE`, pressionar POWER uma vez (dispara
+    `oafFinish`→`LGY_backupGbaSave`), pegar
+    `/3ds/open_agb_firm/saves/sio_probe.sav` e rodar
+    `py -3 tools/probe/read_sav.py caminho/sio_probe.sav`.
+  - **Aguardando o usuário rodar no 3DS e enviar o output do parser / .sav.**
+  - Depois: montar segundo probe para overlay persistente + vetor SWI em runtime
+    e acesso ARM9↔EWRAM (exige compilar open_agb_firm modificado no WSL; falta
+    verificar dependências do Makefile: firm_builder/firmtool, dma330as).
+- Marco 3: shim ARM7 mínimo (handler SWI, shadow SIOCNT/RCNT/SIODATA32, SIO dummy,
+  instalação pelo ARM9/ARM11 + cave).
+- Marco 4: porte do modelo RFU do gpSP + mailbox/relay ARM9/ARM11 + UI.
+- Marco 5: transporte dev PC/UDP; depois IR entre dois 3DS; depois Wi-Fi.
+- Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
+  sites não reconhecidos).
+
+Última pergunta respondida pelo usuário: "agora vamos seguir o plano" → segui
+para o Marco 1 (scanner). Próximo passo prático: validar o scanner em código GBA
+real (precisa instalar devkitARM ou obter ROM homebrew/decomp) e/ou partir para o
+Marco 2 (probe de hardware).
+
+## 6. Validação em ROMs reais (homebrew, 2026-12-27)
+
+- ROMs pré-compiladas de `afska/gba-link-connection` v8.0.5 baixadas para
+  `C:\Users\santa\references\roms\`: `LinkRawWireless_demo.gba`,
+  `LinkWireless_demo.gba`, `LinkWireless_prof_code_rom.gba`,
+  `LinkWireless_prof_code_iwram.gba`, `LinkCable_basic.gba`,
+  `LinkUniversal_full.gba`.
+- Resultado do scanner (ARM+Thumb):
+  - LinkRawWireless_demo: 127 sites (0 ARM/127 Thumb) — `0x128` 94, `0x134` 15,
+    `0x120` 10, `0x12A` 8.
+  - LinkCable_basic: 28 Thumb — `0x128` 15, `0x12A` 6, `0x134` 4, `0x120/122/126` 1
+    cada; `--arm-only` = 0.
+  - LinkWireless_demo: 444 (49 ARM/395 Thumb) — `0x128` 355, `0x120` 37, `0x12A`
+    36, `0x134` 16.
+  - LinkWireless_prof_code_rom: 250 Thumb; `_iwram`: 469 (48 ARM/421 Thumb);
+    LinkUniversal_full: 458 (49 ARM/409 Thumb).
+- Distribuição de registradores/larguras coerente com a biblioteca; instruções ARM
+  reais e repetidas (ex.: `0xE1D322B8` = `LDRH r2,[r3,#0x28]`). Muitos sites por
+  causa de inlining (biblioteca header-only).
+- Conclusão: Marco 1 validado em ROMs homebrew reais. Falta validar em ROMs
+  comerciais e casos de base callee-saved através de `BL`.
+
+## 7. Instrução de continuidade
+
+- Ao retomar (ou ao aproximar do limite de tokens): atualizar este arquivo com o
+  que mudou (decisões, arquivos criados/editados, resultados, próximos passos) e
+  relê-lo antes de responder/continuar.
+- Responder sempre em português (Brasil), conciso e técnico.
