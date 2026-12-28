@@ -584,6 +584,29 @@ lógica de rede.
         Firmware recompilado: **133.120 bytes (15:18)**; `rfu_probe.gba` não
         mudou (61.088 bytes, 15:05). **Aguardando teste do usuário só com o
         firmware novo.**
+      - **TESTE 4 EM HARDWARE (firmware 15:18, rfu_probe v2 15:05) — 10 de 11
+        checks PASSARAM**: `flags=05FF/07FF`: login, SYSVER (00830117),
+        SYSSTAT idle/host (host=010023D3), SYSCFG, HOST_START, HOST_ACCEPT,
+        Wait host (99660128 0F0F), HOST_STOP+erro (996601EE/1), reset+Wait
+        IDLE (99660129 0F), SRAM OK; diagnóstico `tr=11223344 st=4D494853
+        t=2`, `tb=45544953 6/3`, `traps=775`, `sd=11223344`; parser mostrou
+        `arm=0x87654321` (ARM ldr/str word OK). **Único FAIL: `arm` (bit 9,
+        estágio 7)**. Causa: no `armExec` (shim/source/sio_model.c) a
+        semântica do bit I (bit 22) das transferências ARM de halfword/byte
+        com sinal estava INVERTIDA: na codificação ARM real, I=1 significa
+        deslocamento imediato (immH:immL) e I=0 significa registrador (Rm).
+        Assim `ldrh r0,[r0]` (`armReadSiocnt`, 0xE1D000B0, I=1) foi tratado
+        como offset de registrador (base+regs[0] = 0x08000250) em vez de
+        imediato 0 → v3 sem bit 12 → flag ARM_RW não setada (os testes host
+        mascaram o bug porque usavam encodings sintéticos errados,
+        0xE19100B0/0xE18100B0). **Corrigido às 23:39**: condição invertida
+        em `armExec` (if (I) imm8 else regs[Rm]); testes host atualizados com
+        encodings reais (STRH 0xE1C100B0, LDRH 0xE1D100B0, LDRSH 0xE1D100F0,
+        STRH pós-indexado 0xE0C100B2) + teste novo de LDRH com offset de
+        registro (0xE19100B2) — todos passando. Firmware recompilado:
+        **133.120 bytes (23:39)**; blob 8.620 bytes; `rfu_probe.gba` não
+        mudou (61.088 bytes, 15:05). **Aguardando teste do usuário só com o
+        firmware novo (esperado flags=07FF/07FF).**
       - **Depois do probe 4**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no
@@ -603,17 +626,16 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Próximo passo prático (aguardando usuário): **teste do probe 4 v2 (shim RFU) em
-hardware com o firmware corrigido**. Copiar `open_agb_firm.firm` (133.120
-bytes, **15:18** — correção do índice do trap no shimSwiTrap) para o SD
-(backup do firmware; `linkChannel=false` recomendado); o `rfu_probe.gba` v2
-(61.088 bytes, 15:05) é o mesmo do teste anterior. Rodar `rfu_probe.gba`; a
-tela deve mostrar `RFU PROBE v2`, `flags=07FF/07FF`, `login=1 ver=1 stat=1
-cfg=1`, `host=1 acc=1 wait=1 stop=1`, `disc=1 arm=1 sram=1`, `tr=11223344
-st=4D494853 t=2`, `tb=45544953 6/3`, `DONE`. Pressionar POWER e enviar
-`rfu_probe.sav` + foto; conferir com `py -3 tools/probe/read_rfu_sav.py`. Em
-seguida: IRQ7/IF7 real + tick para modo IRQ/assíncrono, transporte RFU pelo
-canal KEYCNT, scanner de sites em C no ARM11 (com dataflow/CFG) e teste com
+Próximo passo prático (aguardando usuário): **teste do probe 4 v2 em hardware
+com o firmware de 23:39**. Copiar `open_agb_firm.firm` (133.120 bytes,
+**23:39** — correção do bit I das transferências ARM halfword/signed) para o
+SD (backup do firmware; `linkChannel=false` recomendado); o `rfu_probe.gba` v2
+(61.088 bytes, 15:05) é o mesmo. Rodar `rfu_probe.gba`; esperado: `RFU PROBE
+v2`, `flags=07FF/07FF`, todos os checks `=1`, `tr=11223344 st=4D494853 t=2`,
+`tb=45544953 6/3`, `DONE`. Pressionar POWER e enviar `rfu_probe.sav` + foto;
+conferir com `py -3 tools/probe/read_rfu_sav.py`. Em seguida: IRQ7/IF7 real +
+tick para modo IRQ/assíncrono, transporte RFU pelo canal KEYCNT, scanner de
+sites em C no ARM11 (com dataflow/CFG) e teste com
 `LinkRawWireless_demo.gba`/jogos.
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)

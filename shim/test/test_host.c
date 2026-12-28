@@ -53,7 +53,7 @@ enum { SITE_T_STRH = 0, SITE_T_LDRH, SITE_T_STR, SITE_T_LDR, SITE_T_STR_REG, SIT
        SITE_T_COUNT };
 
 enum { ASITE_STR = 0, ASITE_LDR, ASITE_STRH, ASITE_LDRH, ASITE_LDR_REG, ASITE_STRH_POST,
-       ASITE_LDRSH, ASITE_COUNT };
+       ASITE_LDRSH, ASITE_LDRH_REG, ASITE_COUNT };
 
 static u32 g_regs[16];
 
@@ -75,11 +75,12 @@ static void setupSites(void)
 	// ARM: rn = r1, rd = r0, rm = r2.
 	t->arm[ASITE_STR].origInstr = 0xE5810000; // str  r0,[r1,#0]
 	t->arm[ASITE_LDR].origInstr = 0xE5910000; // ldr  r0,[r1,#0]
-	t->arm[ASITE_STRH].origInstr = 0xE18100B0; // strh r0,[r1,#0]
-	t->arm[ASITE_LDRH].origInstr = 0xE19100B0; // ldrh r0,[r1,#0]
+	t->arm[ASITE_STRH].origInstr = 0xE1C100B0; // strh r0,[r1,#0]
+	t->arm[ASITE_LDRH].origInstr = 0xE1D100B0; // ldrh r0,[r1,#0]
 	t->arm[ASITE_LDR_REG].origInstr = 0xE7910002; // ldr r0,[r1,r2]
-	t->arm[ASITE_STRH_POST].origInstr = 0xE08100B2; // strh r0,[r1],#2
-	t->arm[ASITE_LDRSH].origInstr = 0xE19100F0; // ldrsh r0,[r1,#0]
+	t->arm[ASITE_STRH_POST].origInstr = 0xE0C100B2; // strh r0,[r1],#2
+	t->arm[ASITE_LDRSH].origInstr = 0xE1D100F0; // ldrsh r0,[r1,#0]
+	t->arm[ASITE_LDRH_REG].origInstr = 0xE19100B2; // ldrh r0,[r1,r2]
 }
 
 static void t16w(u32 addr, u32 val)
@@ -412,6 +413,12 @@ static void testRegisters(void)
 	g_regs[1] = 0x04000122;
 	shim_sio_site(SHIM_SWI_BASE + ASITE_LDRSH, g_regs, 0x00);
 	CHECK(g_regs[0] == 0xFFFFFFFF);
+
+	// Register-offset halfword load (I bit 22 == 0): ldrh r0,[r1,r2]
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[1] = 0x04000120; g_regs[2] = 2;
+	shim_sio_site(SHIM_SWI_BASE + ASITE_LDRH_REG, g_regs, 0x00);
+	CHECK(g_regs[0] == 0x0000FFFF);
 }
 
 static void testAdapterIdleAndHost(void)

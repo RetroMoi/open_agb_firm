@@ -533,11 +533,13 @@ static void armExec(u32 *const regs, u32 insn, u32 siteAddr)
 		const u32 op = (insn >> 5) & 3u; // 1=H, 2=SB, 3=SH
 		const u32 base = regs[rn];
 
+		// ARM encoding of extra loads/stores: I (bit 22) == 1 means immediate
+		// offset (immH:immL) and I == 0 means register offset (Rm).
 		u32 offset;
 		if (I)
-			offset = regs[insn & 0xFu];
-		else
 			offset = (((insn >> 8) & 0xFu) << 4) | (insn & 0xFu);
+		else
+			offset = regs[insn & 0xFu];
 
 		const u32 newBase = U ? (base + offset) : (base - offset);
 		const u32 addr = P ? newBase : base;
