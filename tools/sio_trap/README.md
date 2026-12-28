@@ -98,11 +98,18 @@ wsl -d Ubuntu -u root -- bash /mnt/c/Users/santa/open_agb_firm/tools/sio_trap/ru
 |---|---|---|---|
 | rfu_probe.gba | 9 | 9 | 0 |
 | LinkCable_basic | 49 | 53 | 4 |
-| LinkRawWireless_demo | 260 | 282 | 22 |
-| LinkWireless_demo | 824 | 1186 | 362 |
-| LinkWireless_prof_code_rom | 461 | 640 | 179 |
-| LinkWireless_prof_code_iwram | 868 | 1239 | 371 |
-| LinkUniversal_full | 836 | 1149 | 313 |
+| LinkRawWireless_demo | 260 | 290 | 30 |
+| LinkWireless_demo | 824 | 1164 | 340 |
+| LinkWireless_prof_code_rom | 461 | 628 | 167 |
+| LinkWireless_prof_code_iwram | 868 | 1222 | 354 |
+| LinkUniversal_full | 836 | 1140 | 304 |
+
+Além dos estados pendentes de branch, o scanner C preserva os registradores
+**callee-saved (r4-r11)** através de chamadas `BL/BLX` (só limpa r0-r3/r12),
+pois o GCC guarda endereços-base de SIO neles antes de chamadas (ex.:
+`LinkRawWireless_demo` 0x0800D9DA/D9DE, D9F8/D9FC, DA16/DA1A e DA86/DA8C —
+escritas de RCNT no `pingAdapter`/`activate` que o scanner Python perdia e
+que faziam o login falhar com 0xFFFFFFFF em hardware).
 
 Os extras foram conferidos por disassembly (ex.: loops de polling em
 `LinkRawWireless_demo` 0x080003BE e 0x0800093E; código ARM de

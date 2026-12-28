@@ -108,6 +108,13 @@ static inline void regsReset(Regs *r)
 	r->known = 0;
 }
 
+// Calls only clobber caller-saved registers (AAPCS: r0-r3, r12). Callee-saved
+// registers (r4-r11) commonly keep SIO base addresses across calls.
+static inline void regsResetCaller(Regs *r)
+{
+	r->known &= (uint16_t)~((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 12));
+}
+
 static inline bool regRead(const Regs *r, uint32_t reg, uint32_t pcValue, uint32_t *val)
 {
 	if(reg == 15u) { *val = pcValue; return true; }
@@ -491,12 +498,22 @@ static void armStep(Ctx *c, uint32_t addr, uint32_t insn, Regs *r)
 	if((insn & 0x0E000000u) == 0x0A000000u)
 	{
 		const bool link = (insn & 0x01000000u) != 0;
-		if(!link)
+		if(uncond)
+		{
+			if(link)
+				regsResetCaller(r);
+			else
+			{
+				const int32_t off = signExtend(insn & 0x00FFFFFFu, 24u) * 4;
+				pendingRecord(c, addr + 8u + (uint32_t)off, r);
+				regsReset(r);
+			}
+		}
+		else if(!link)
 		{
 			const int32_t off = signExtend(insn & 0x00FFFFFFu, 24u) * 4;
 			pendingRecord(c, addr + 8u + (uint32_t)off, r);
 		}
-		if(uncond) regsReset(r);
 		return;
 	}
 
@@ -843,10 +860,10 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		return;
 	}
 
-	// Format 19: BL/BLX prefix.
+	// Format 19: BL/BLX prefix. Only caller-saved regs are clobbered.
 	if((hw & 0xF800u) == 0xF000u)
 	{
-		regsReset(r);
+		regsResetCaller(r);
 		return;
 	}
 }

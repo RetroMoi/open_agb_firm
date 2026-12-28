@@ -669,6 +669,28 @@ lógica de rede.
         de login/HELLO e estado `AUTHENTICATED` (comandos síncronos pelo
         menu A, ex. 0x19 StartHost). Observação: modo async/IRQ do demo
         ainda não funciona (shim v1 sem IF7/tick).
+      - **Teste do caminho genérico (probe clean, 28/12)**: `rfu_probe_clean.gba`
+        (59.004 bytes, sem descritor OAFLRFU1) com firmware 23:54 +
+        `wirelessShim=true` → **PASSOU TUDO** (`flags=07FF/07FF`,
+        `tr=11223344 st=4D494853 t=2`, `tb=45544953 6/3`, `traps=775`):
+        scanner C + tabela v2 por endereço + patch + hook PXI validados em
+        hardware.
+      - **BUG no LinkRawWireless_demo (28/12, 1º teste)**: login falhava no
+        pacote 3 com `received 0xFFFFFFFF`. Diagnóstico via disassembly:
+        `pingAdapter`/`activate` usam r4 (callee-saved) para o ponteiro de
+        RCNT carregado ANTES de chamadas BL (logs); o scanner limpava TODOS
+        os registradores em BL, perdendo os acessos 0x0800D9DA/D9DE (SO out),
+        D9F8/D9FC (SD out), DA16/DA1A (SD high) e DA86/DA8C (RCNT &= ~0x8000)
+        → sombra RCNT ficava em 0x8000 (modo GPIO) e writeSiocnt não
+        processava os transfers (start bit preso → cancel/timeout → noData
+        0xFFFFFFFF). Correção no `scan_sio.c`: `regsResetCaller()` — em
+        BL/BLX (Thumb format 19 prefix e ARM BL) limpa só r0-r3/r12,
+        preservando r4-r11. `LinkRawWireless_demo` passou de 282 → 290 sites
+        (inclui os 8 de RCNT); compare segue com `missing=0` em todas as ROMs
+        (LinkWireless_demo 1164, prof_rom 628, prof_iwram 1222,
+        LinkUniversal_full 1140, LinkCable_basic 53). Firmware recompilado:
+        **141.312 bytes (00:15, 28/12)**. **Aguardando novo teste do demo com
+        o firmware novo.**
       - **Depois**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no
