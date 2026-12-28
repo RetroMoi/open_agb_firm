@@ -353,6 +353,25 @@ Consequências práticas (seguir sempre):
       transmitia — verificar alinhamento/aproximação das janelas IR (costas
       voltadas uma para a outra, ~5 cm) e testar com o terceiro 3DS (Old
       pequeno) para isolar alcance/direção.
+  - **TESTE REAL 3 (28/12 ~10:15) — CONEXÃO RFU REAL BEM-SUCEDIDA via
+    IR entre N3DS XL (host) e 3DS XL (cliente)**:
+    - Após o firmware de 10:06 (commit `8209913`), o cliente mostrou a lista
+      do servidor / `Press START to connect`; ao conectar, o host mostrou
+      `Connection accepted!`. Logs (`ir_debug`):
+      - N3DS host: `sent=61 txFrames=61 txBytes=2666 rxDelivered=35
+        rxBytes=917 recv=35 drop=0 q=1 badF=0 badCrc=0 i2cErr=0`;
+      - 3DS XL cliente: `sent=35 txFrames=35 txBytes=916 rxDelivered=61
+        rxBytes=2666 recv=36 drop=25 q=0 badF=0 badCrc=0 i2cErr=0`.
+      - Casamento perfeito nos bytes: host TX 2666 = cliente RX 2666; cliente
+        TX 916 ≈ host RX 917 (1 byte de ruído). Zero CRC/quadro ruim/erro I2C.
+      - `drop=25` na fila `LinkRfu` do cliente (fila de 16 entradas enchendo
+        em rajadas; o RFU retransmite e não houve sendErr). Observar se causa
+        lentidão/timeout no `messageLoop`; se necessário aumentar a fila ou a
+        drenagem por poll.
+    - Ainda falta validar no hardware: entrada no `messageLoop` dos dois
+      (`Player #0 (2 total)` / `Player #1 (2 total)`, `p0/p1`), incrementos
+      com A (`p1` 11→12→13, `p0` 1→2), ACKs assentando, estabilidade por
+      dezenas de segundos e teste com 3 consoles.
   - **Validação física pendente (requer usuário)**: copiar
     `open_agb_firm.firm` para o SD (backup do anterior), config
     `[advanced] wirelessShim=true` (implica `linkChannel=true`) e
