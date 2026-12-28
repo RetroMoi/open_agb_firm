@@ -618,6 +618,33 @@ lógica de rede.
         `tools/probe/rfu_probe/RESULTS.md`. **Marco 3a validado em hardware**:
         trap SWI + tabela de sites na cave FCRAM + modelo SIO virtual + modelo
         RFU (gpSP) em polling, Thumb e ARM.
+      - **Scanner C no ARM11 (2026-12-27/28, feito e validado no host)**:
+        `include/arm11/scan_sio.h` + `source/arm11/scan_sio.c` (compila no
+        firmware ARM11 e no host com gcc; `SioSite` com address/rawInsn/
+        effectiveAddr/offset/mode/load/size/signed/cond/rd/base/writeback/
+        swp; `sioScanRom(rom, size, base, SioScanList*)`). Porte fiel do
+        `scan_sio.py` + **estados pendentes de branch** (`PEND_SLOTS=128`):
+        em B/Bcc com alvo para frente guarda o estado de constantes
+        (merge conservador) e aplica ao atingir o alvo, mas só se adicionar
+        bits conhecidos e sem conflito com o estado linear (evita estados
+        falsos vindos de dados saltando para dentro do código; achado no
+        LinkCable_basic: branch de dado em 0x0800007A para 0x080004EE; com
+        filtro, `missing=0` em todas as ROMs). Ferramentas host:
+        `tools/sio_trap/scan_c_host.c` (CLI), `compare_scan.py`,
+        `test_pending.py` (blob sintético: C acha 1 site, Python 0),
+        `run_scan_all.sh` (compila com `-Wall -Wextra -Werror` e roda tudo).
+        Resultados (`missing=0` em todas): rfu_probe 9=9; LinkCable_basic
+        49→53; LinkRawWireless_demo 260→282; LinkWireless_demo 824→1186;
+        prof_code_rom 461→640; prof_code_iwram 868→1239; LinkUniversal_full
+        836→1149; extras conferidos por disassembly (loops de polling e código
+        ARM: ex. 0x080134F4 `ldrh r2,[r3,#0x28]`). Firmware recompilou com o
+        scanner incluído (133.120 bytes, 23:51; ainda não chamado pelo
+        `setupRfuShim`). Commit/push feitos.
+      - **Próximo**: tabela de sites por endereço (busca binária por LR na
+        cave, sem limite de 128/modo) ou índice estendido; ligar o scanner C no
+        `setupRfuShim()` para qualquer ROM (com opção de config, ex.
+        `wirelessShim`), patchear todos os sites e testar com
+        `LinkRawWireless_demo.gba`.
       - **Depois do probe 4**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no

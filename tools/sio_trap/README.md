@@ -71,6 +71,48 @@ registrador Thumb, reset em branch/BL/BX e limites dos ranges.
 
 Resultado atual: **15 testes, todos passando**.
 
+## Scanner em C (firmware ARM11): `source/arm11/scan_sio.c`
+
+Porte do scanner para C (`include/arm11/scan_sio.h`, `source/arm11/scan_sio.c`,
+compilado junto com o firmware ARM11), com uma melhoria sobre o sweep linear
+do Python: **estados pendentes de branch** — em branches com alvo para frente,
+o estado de constantes dos registradores é guardado e aplicado quando a
+varredura linear alcança o alvo (com filtro para não sobrescrever estado
+linear válido com estados conflitantes/vindos de dados). Isso recupera acessos
+SIO em cabeçalhos de loop / blocos mesclados que o scanner Python perde
+(ex.: `ldrh` no header do loop de polling).
+
+Validação no host (WSL):
+
+```powershell
+wsl -d Ubuntu -u root -- bash /mnt/c/Users/santa/open_agb_firm/tools/sio_trap/run_scan_all.sh <ROMs...>
+```
+
+- `test_pending.py`: blob Thumb sintético (ldr literal → branch sobre código
+  morto → `ldrh [r1]`): o Python acha 0 sites, o C acha 1.
+- `compare_scan.py`: compara campo a campo com o `scan_sio.py`; o C deve
+  conter todos os sites do Python (superconjunto). Resultados atuais (todos
+  com `missing=0`):
+
+| ROM | Python | C | extras |
+|---|---|---|---|
+| rfu_probe.gba | 9 | 9 | 0 |
+| LinkCable_basic | 49 | 53 | 4 |
+| LinkRawWireless_demo | 260 | 282 | 22 |
+| LinkWireless_demo | 824 | 1186 | 362 |
+| LinkWireless_prof_code_rom | 461 | 640 | 179 |
+| LinkWireless_prof_code_iwram | 868 | 1239 | 371 |
+| LinkUniversal_full | 836 | 1149 | 313 |
+
+Os extras foram conferidos por disassembly (ex.: loops de polling em
+`LinkRawWireless_demo` 0x080003BE e 0x0800093E; código ARM de
+`LinkWireless_demo` 0x080134F4 `ldrh r2,[r3,#0x28]`) — são acessos SIO reais.
+
+> Nota: o shim atual usa índice no imediato do SWI (limite 128 sites por
+> modo); a próxima etapa é trocar para busca por endereço (LR) na tabela de
+> sites (ordenada, na cave) para suportar os 200–1200 sites de jogos reais e
+> ligar o scanner no `setupRfuShim()` para qualquer ROM.
+
 ## Validação em ROMs reais (homebrew)
 
 Foram baixadas ROMs pré-compiladas de `afska/gba-link-connection` v8.0.5 para
