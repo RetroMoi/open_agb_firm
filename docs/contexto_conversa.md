@@ -698,6 +698,44 @@ lógica de rede.
         (login 10 pacotes + HELLO + troca 2 Mbps). **Caminho genérico
         validado em ROM de terceiros** (290 sites Thumb, tabela v2, hook
         PXI). Registrado em `tools/probe/rfu_probe/RESULTS.md`.
+      - **Demo menu (28/12)**: 1ª tentativa deu `< failure :(` em `0x10 (Hello)`
+        e `0x13 (SystemStatus)` logo após o reset; na tentativa seguinte
+        **funcionaram** (provável estado transitório/uso, não reproduzido;
+        revisitar se voltar a ocorrer). O reset/`AUTHENTICATED` continua ok.
+      - **PRÓXIMO MARCO — IRQ7/IF7 real + tick (modo IRQ/assíncrono) —
+        DESENHO**: (1) hook de IRQ no vetor 6 via overlay: em
+        `LGY_setGbaSwiHook` (libn3ds) escrever `a7_vector[6] = 0xE51FF004`
+        (`ldr pc,[pc,#-4]` → slot 0x1C = mesmo handler H do SWI). Em
+        `shim_entry.s`, `shimSwiTrap` detecta modo IRQ (`mrs cpsr; and #0x1F;
+        cmp #0x12`): salva r0-r12,lr na pilha IRQ, chama
+        `shimIrqC()` → `shim_sio_irq_handler()` (retorna 0=forward, 1=swallow):
+        0 → restaura regs e `ldr pc, =0x128` (BIOS IRQ dispatcher, IF
+        intacto); 1 → restaura e `subs pc, lr, #4`. SWI path inalterado.
+        (2) gerador de IRQ7: usar o bloco SIO real como dummy (RCNT=0,
+        SIOCNT normal mode + bit14 IRQ + start; 8-bit 2MHz = 67 ciclos p/
+        IRQ de jogo; 32-bit 256kHz = ~2097 ciclos/~125 µs p/ tick periódico).
+        Estado novo no `SioState` (EWRAM): `irqMode` (0 nenhum, 1 one-shot
+        jogo, 2 tick), `forwardOnTick`. `requestGameIrq()`: se nada em voo,
+        arma one-shot rápido; se tick em voo, marca forwardOnTick. No
+        handler IRQ: se one-shot/forwardOnTick → retorna 0 (forward ao BIOS,
+        IF7 fica p/ o jogo); se tick → limpa IF7 (`REG_IF=0x80`), chama
+        `shim_sio_update_time()`/`rfu_update` e `updateTickState()`: se o
+        modelo entregou palavra (rfu_update retornou IRQ) `requestGameIrq()`
+        arma one-shot e o handler engole o tick; senão rearma tick se
+        necessário. (3) `writeSiocnt`: transferência master com bit14 setado
+        → chama `requestGameIrq()` após completar virtual (IF7 real chega em
+        ~4-16 µs); `sioPostAccess`/`shim_sio_update_time` passam a olhar o
+        retorno de `rfu_update()` (entrega em WAITEVENT/WAITRESP) e chamar
+        `requestGameIrq()`. `updateTickState()` (chamado após cada trap/IRQ):
+        arma tick longo se `(comstate==WAITEVENT||WAITRESP) && (siocnt &
+        0x4000) && !(siocnt & 1)` e IME/IE7 reais habilitados; polling
+        (bit14=0) continua sem ticks (probes v2 intactos). Testar primeiro
+        com probe de IRQ (ISR serial com `irqSet(IRQ_SERIAL,...)`): transfer
+        master async e Wait em modo slave esperando IRQ sem polling; depois
+        opções async do LinkRawWireless_demo.
+      - **Depois**: transporte RFU pelo canal KEYCNT (`rfu_net_send/poll`) e
+        testes com dois 3DS/PC harness; ROMs >16 MiB (outra cave); otimizar
+        scanner no boot.
       - **Depois**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no

@@ -93,6 +93,9 @@ Conclusões:
 - Limitações atuais do shim v1 (polling only): ainda sem IRQ7/IF7 real/tick
   (modo async do demo não funciona), sem transporte de rede (peers) e sem
   suporte a ROMs > 16 MiB no caminho genérico (cave em `0x09F00000`).
+- Menu do demo (`0x10 Hello`, `0x13 SystemStatus`): falhou na 1ª tentativa
+  logo após o reset e funcionou na tentativa seguinte (comportamento
+  transitório não reproduzido; observar se retorna).
 
 ## Limitações da v1 (próximos passos)
 
