@@ -35,6 +35,7 @@ shim.elf: $(OBJS) shim.ld
 	@if $(PREFIX)nm $@ | grep -Eq ' [bBdD] '; then \
 		echo "ERROR: shim blob has .data/.bss (must live in EWRAM)"; \
 		$(PREFIX)nm $@ | grep -E ' [bBdD] '; exit 1; fi
+	@$(PREFIX)objdump -d $@ | python3 tools/check_blob.py
 
 shim.bin: shim.elf
 	$(PREFIX)objcopy -O binary $< $@

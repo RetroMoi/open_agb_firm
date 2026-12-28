@@ -493,6 +493,77 @@ Consequências práticas (seguir sempre):
       congelado no host/cliente, o GBA travou em IRQ/loop; se avançar, o GBA
       está rodando e o problema é IR/protocolo; se `ir.rxBytes` não crescer,
       é alinhamento/IR.
+    - **Logs recebidos (28/12 18:42-43) + relato "nessa nova firmware do
+      open_agb, agora ele trava na tela inicial, antes mesmo de apertar A"**:
+      - Host: `frame=1521 core1=1175752 link.frames=0 crc=0 to=0 ab=0 gl=0
+        st=0 act=0 cmd=00 pos=0 out=0000; rfu.id=60880 sent=0 sendErr=0 recv=0
+        drop=0 q=0; ir.ready=1 txFrames=0 txBytes=0 rxBytes=0 rxDel=0 irq=0`.
+      - Cliente: `frame=120033 core1=92762968 link.frames=48 crc=0 to=0 ab=0
+        gl=0 st=0 act=0 cmd=11 pos=4 out=031D; rfu.id=54295 sent=0
+        sendErr=0 recv=28 drop=345 q=16; ir.ready=1 txFrames=0 txBytes=0
+        rxBytes=17158 rxDel=373 badF=0 badCrc=0 i2cErr=0 irq=2980`.
+      - Leitura: nos dois logs o contador `frame` parou (o loop de vídeo do
+        ARM9 para de sinalizar `g_frameReadyEvent` quando o GBA não roda o
+        handler de VBlank) → as duas CPUs do GBA travaram. No host
+        `link.frames=0` e `ir.txFrames=0`: o shim nunca completou nenhum frame
+        KEYCNT (`rfu_net_send`/`poll` não chegaram ao ARM11), ou seja, o host
+        também travou logo após exibir `Listening...` (a tela fica congelada,
+        parecendo normal). Os 373 frames IR válidos recebidos pelo cliente
+        (`rxDel=373`, `badCrc=0`) e a fila cheia (`drop=345`, `q=16`) vieram
+        de uma sessão anterior do host (o host atual nunca transmitiu).
+      - **Causa raiz no firmware de 11:26 (dd305d6)**: `stmdb sp!, {lr}^` no
+        `.Ltrap` usa **writeback (W=1) com S=1**; o datasheet ARM7TDMI
+        (DDI 0029E §4.11.4) diz que writeback não deve ser usado com
+        transferência de banco user ("Base write-back should not be used when
+        this mechanism is employed"). Além disso, a instrução seguinte ao
+        `ldmia sp, {r0-r12, lr}^` era `add sp, sp, #56`, que lê SP (registrador
+        bancado em SVC) exatamente no ciclo seguinte ao LDM^ — o datasheet
+        exige um dummy (`mov r0, r0`) nesse ciclo ("care must be taken not to
+        read from a banked register during the following cycle"). Unicorn/QEMU
+        não modelam nenhuma das duas restrições; por isso todos os testes de
+        emulador passavam. Em simulação no emulador (hooks que emulam a
+        ausência de writeback do STM^ ou a leitura do banco user no ciclo
+        seguinte), o shim antigo derruba o `LinkWireless_demo` logo após
+        pressionar A (crash dentro do trap em `0x09F0009C` ou salto para
+        `0x00000000`), enquanto o shim corrigido passa normalmente. Isso é
+        compatível com o sintoma "trava na tela inicial": o `LinkWireless_demo`
+        não executa nenhum trap nem IRQ antes de A (só um SWI 0x10 de BIOS no
+        `initTTE()`), então a tela "Press A to start" aparece; ao pressionar A,
+        `activate()` faz ~225 traps e quebra no primeiro. Se o congelamento
+        ocorrer sem nenhum input (nem o menu do open_agb_firm abrir/responder),
+        isso não é explicado pelo shim (não há trap antes de A) — pedir log.
+      - **Correção (`shim/source/shim_entry.s`)**: `.Ltrap` agora usa
+        `stmdb sp, {lr}^` (sem writeback; grava LR do user em `[sp-4]=X-12`),
+        `nop`, `sub sp, sp, #4` (sp_svc = X-12) e, no retorno,
+        `ldmia sp, {r0-r12, lr}^` + `nop` + `add sp, sp, #56` + ... +
+        `movs pc, lr`. Continua usando 12 B em `sp_svc` (8 B de `{r0,r1}` + 4 B
+        do LR), cabendo nos 64 B mesmo com o frame de 16 B do `swi_vector` da
+        BIOS real (confirmado no `gba_bios.bin`: 0x140 faz `push {fp,ip,lr}` +
+        `stmdb sp!,{spsr}` = 16 B em sp_svc, depois muda para SYSTEM).
+      - **Guardas novas**: `shim/tools/check_blob.py` roda no `make` do shim
+        sobre `objdump -d shim.elf` e rejeita qualquer LDM/STM com `!`+`^` ou
+        LDM/STM^ não seguido de NOP; `tools/emu/test_arm7tdmi_hazards.py`
+        (adicionado ao `run_tests.sh`) repete a checagem estática e monitora
+        dinamicamente os traps executados no `LinkWireless_demo` (225 STM^ e
+        225 LDM^ no `activate()`, todos seguidos de NOP). `shim/shim.bin`
+        **14.164 bytes**.
+      - **Emulador (`tools/emu/gba.py`)**: BIOS e ROM agora são somente leitura
+        para a CPU GBA (`UC_PROT_READ|EXEC` + `UC_HOOK_MEM_WRITE_PROT` que
+        descarta a escrita; DMA/CpuSet ignoram destinos em ROM/BIOS), como no
+        hardware. Isso corrigiu crashes de fidelidade do emulador: o Digimon
+        Battle Spirit escreve no vetor 0x18 da BIOS (entrada nula da tabela;
+        no hardware é ignorado) e no emulador sobrescrevia o vetor IRQ,
+        derrubando o jogo em `pc=0x1C`; após a correção, Digimon, Super Mario
+        Advance 2/4, Sonic Advance 2/3, Sonic Battle, Pokémon Ruby/Emerald e
+        FireRed rodam 60+ frames com e sem shim (FireRed/Emerald param no mesmo
+        loop de espera de IRQ em ambos os modos — limitação de fidelidade do
+        emulador, não do shim).
+      - **Novo firmware (ARM7TDMI fix)**: `open_agb_firm.firm` **161.792 bytes
+        (28/12 19:28:39)**, SHA-256
+        `3CC1D88775191B940D44A9DFD26AF6FB93B931D9EC3B9BBE122157B74962BACA`;
+        `shim/shim.bin` **14.164 bytes**. Suíte completa passando (`shim`
+        host, `link_test` rfu/ir, emulador `6/6`, `5/5`, `1/1`, IR `1/1`,
+        ARM7TDMI hazards).
   - **Validação física pendente (requer usuário)**: copiar
     `open_agb_firm.firm` para o SD (backup do anterior), config
     `[advanced] wirelessShim=true` (implica `linkChannel=true`) e

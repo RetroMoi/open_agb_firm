@@ -23,6 +23,12 @@ wireless entre dois "consoles" virtuais e o transporte IR real do firmware
     IFBIOS + vetor de IRQ do usuário), I/O, paleta, VRAM, OAM, janela de ROM
     de 32 MiB (cave do shim em `0x09F00000`) com espelhos em `0x0A000000` e
     `0x0C000000` (Wait State 1/2, usados por jogos comerciais), SRAM.
+    BIOS e ROM são **somente leitura** para a CPU (páginas `UC_PROT_READ|EXEC`
+    + hook `UC_HOOK_MEM_WRITE_PROT` que descarta a escrita, como no GBA real;
+    DMA/CpuSet também ignoram destinos em ROM/BIOS). Isso é fidelidade
+    necessária: o Digimon Battle Spirit escreve no vetor 0x18 da BIOS (entrada
+    nula da tabela; no hardware é ignorado) e no emulador isso sobrescrevia o
+    vetor IRQ e derrubava o jogo em `pc=0x1C`.
     `Gba(..., swi_hook=False)` monta o overlay de vetores original (`SWI ->
     0x140`, `IRQ -> 0x128`), sem o hook do shim, para comparar ROMs
     comerciais com/sem shim.
@@ -110,9 +116,12 @@ o FireRed com shim morre em `pc=0x80000000`/`UC_ERR_FETCH_UNMAPPED` (ou
 Com o frame novo (`[13]=LR user via STM^/LDM^`, `[14]=retorno do SWI`) o
 FireRed com shim passa da inicialização RFU e chega ao mesmo ponto do ROM
 sem shim. `tools/emu/gba.py` também foi endurecido para rodar ROMs
-comerciais (timers, DMA, espelhos de ROM); o teste automatizado dos jogos
-comerciais ainda depende de mais fidelidade do emulador (ex.: pilha de IRQ
-de handlers em modo IRQ), mas a inicialização RFU do FireRed já é coberta.
+comerciais (timers, DMA, espelhos de ROM, BIOS/ROM read-only); com isso
+Digimon Battle Spirit, Super Mario Advance 2/4, Sonic Advance 2/3, Sonic
+Battle e Pokémon Ruby/Emerald/FireRed rodam 60+ frames no emulador com e sem
+shim (FireRed/Emerald chegam ao mesmo loop de espera de IRQ em ambos).
+`test_arm7tdmi_hazards.py` cobre as restrições de S-bit do ARM7TDMI que o
+Unicorn não modela (ver `shim/README.md`).
 
 ## Rede wireless (RFU sobre o canal KEYCNT) e dois consoles virtuais
 

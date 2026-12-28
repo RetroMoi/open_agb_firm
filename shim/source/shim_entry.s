@@ -99,7 +99,14 @@ shimSwiTrap:
 @ sp_svc (and any BIOS SWI frame above it) untouched.
 .Ltrap:
 	@ sp_svc = X-8, pointing at the saved caller r0, r1; r0, r1 are scratch.
-	stmdb sp!, {lr}^          @ sp_svc = X-12; [X-12] = caller LR (user bank)
+	@ Read the caller LR from the user bank with STM^ *without* writeback
+	@ (ARM7TDMI forbids base writeback with S=1; it would be unpredictable).
+	@ STMDB without writeback stores at sp-4 = X-12; then update sp_svc.
+	@ NOP after the banked transfer: never read/write a banked register (sp!)
+	@ in the cycle immediately after an S-bit LDM/STM on ARM7TDMI.
+	stmdb sp, {lr}^           @ [X-12] = caller LR (user bank); sp untouched
+	nop
+	sub  sp, sp, #4           @ sp_svc = X-12
 	mov  r0, sp               @ r0 = X-12 (SVC scratch base)
 	mov  r1, lr               @ r1 = LR_svc = SWI return address
 	ldr  sp, .Lshim_stack_top @ switch to dedicated EWRAM shim stack
@@ -130,6 +137,7 @@ shimSwiTrap:
 	@ Restore caller r0..r12 and LR (user bank) in one LDM^; then return
 	@ through LR_svc, restoring sp_svc to its entry value.
 	ldmia sp, {r0-r12, lr}^   @ caller r0..r12 + LR_usr; sp (F) unchanged
+	nop                       @ ARM7TDMI: banked-register read hazard after LDM^
 	add  sp, sp, #56          @ SVC sp -> &return address on shim stack
 	ldr  lr, [sp], #4         @ LR_svc = SWI return address; sp += 4
 	ldr  sp, [sp]             @ sp_svc = entry sp_svc (X = F-? saved)

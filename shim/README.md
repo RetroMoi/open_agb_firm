@@ -11,12 +11,22 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
     (EWRAM) e chama `shimTrapC(frame, spsr)` (que extrai a classe/original da
     tabela). Layout do frame: `[0..12]=r0..r12`, `[13]=LR do chamador (banco
     user/system, via STM^/LDM^)`, `[14]=endereço de retorno do SWI (LR_svc)`.
-    Lê `LR` do chamador com `stmdb sp!, {lr}^`, restaura `r0..r12` + `LR`
-    (user) com `ldmia sp, {r0-r12, lr}^` e retorna por `LR_svc` (`movs pc,
-    lr`). Isso permite instruções ARM trapadas que usam `r14`/LR como operando
-    de dados (ex.: `ldr lr, [r4]` com `r4=base SIO`, presente em Pokémon
-    FireRed/Emerald) sem escrever fora do frame nem confundir LR do chamador
-    com o endereço de retorno.
+    Lê `LR` do chamador com `stmdb sp, {lr}^` (sem writeback) + `sub sp, sp,
+    #4`, restaura `r0..r12` + `LR` (user) com `ldmia sp, {r0-r12, lr}^` e
+    retorna por `LR_svc` (`movs pc, lr`). Um `nop` segue cada LDM/STM com S=1
+    (restrições do ARM7TDMI, ver abaixo). Isso permite instruções ARM trapadas
+    que usam `r14`/LR como operando de dados (ex.: `ldr lr, [r4]` com
+    `r4=base SIO`, presente em Pokémon FireRed/Emerald) sem escrever fora do
+    frame nem confundir LR do chamador com o endereço de retorno.
+    - **ARM7TDMI e S-bit (LDM/STM com `^`)**: o datasheet (DDI 0029E §4.11.4)
+      proíbe writeback (`!`) junto com `^` ("Base write-back should not be
+      used") e exige um dummy (ex.: `mov r0, r0`) no ciclo seguinte a um LDM
+      com `^`, pois a leitura de registrador bancado (SP/LR em SVC/IRQ) nesse
+      ciclo pode usar o banco errado. Unicorn/QEMU não modelam nenhuma das
+      duas coisas; `shim/tools/check_blob.py` roda no `make` do shim (sobre o
+      `objdump -d shim.elf`) e rejeita `!`+`^` ou LDM/STM^ não seguido de NOP.
+      `tools/emu/test_arm7tdmi_hazards.py` repete a checagem e monitora os
+      traps executados no emulador.
   - A entrada de IRQ (`.Lirq`) salva `r2-r12, lr` na pilha do shim e chama
     `shimIrqC()`; retorno 0 encaminha para o dispatcher da BIOS (`0x128`), 1
     engole o tick. O handler C também entrega IF7 one-shot e mantém o
@@ -63,8 +73,8 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   `RegisterRamReset` limpar a EWRAM). Os 2 KiB seguintes
   (`0x0203F800..0x0203FFFF`, topo `0x02040000`) são a **pilha dedicada do
   shim**: `shim_entry.s` guarda apenas o par `{r0,r1}` (8 B) na pilha de
-  exceção corrente (o `.Ltrap` usa mais 4 B para ler o LR do chamador via
-  `stmdb sp!, {lr}^`; total 12 B) e passa `sp` para a pilha do shim antes de
+  exceção corrente (o `.Ltrap` usa mais 4 B para guardar o LR do chamador via
+  `stmdb sp, {lr}^` + `sub sp, sp, #4`; total 12 B) e passa `sp` para a pilha do shim antes de
   salvar o resto em `.Ltrap`/`.Lirq`, restaurando `sp_svc`/`sp_irq`
   exatamente ao valor de entrada antes de retornar/encaminhar. Isso é
   essencial porque o dispatcher

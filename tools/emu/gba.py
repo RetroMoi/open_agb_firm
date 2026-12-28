@@ -32,6 +32,7 @@ from unicorn import (
     Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE,
     UC_HOOK_INTR, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_HOOK_MEM_READ_UNMAPPED,
     UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_MEM_FETCH_UNMAPPED,
+    UC_HOOK_MEM_WRITE_PROT,
     UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC,
     UC_MEM_READ, UC_MEM_WRITE,
 )
@@ -168,6 +169,10 @@ class Gba:
         uc = self.uc
         uc.mem_map(BIOS_BASE, BIOS_SIZE, UC_PROT_ALL)
         uc.mem_write(BIOS_BASE, build_bios_image(self.handler_addr, self.swi_hook))
+        # GBA BIOS is ROM: CPU stores to 0x00000000..0x00003FFF are ignored
+        # (some games rely on this, e.g. Digimon writes a null-table entry to
+        # 0x18 instead of branching around it). Protect it and swallow writes.
+        uc.mem_protect(BIOS_BASE, BIOS_SIZE, UC_PROT_READ | UC_PROT_EXEC)
         uc.mem_map(EWRAM_BASE, EWRAM_SIZE, UC_PROT_ALL)
         uc.mem_map(IWRAM_BASE, IWRAM_SIZE, UC_PROT_ALL)
         uc.mem_map(ALIAS_BASE, ALIAS_SIZE, UC_PROT_ALL)
@@ -184,6 +189,10 @@ class Gba:
         uc.mem_write(ROM_BASE, rom_image)
         uc.mem_write(ROM_BASE + ROM_SIZE, rom_image)
         uc.mem_write(ROM_BASE + ROM_SIZE * 2, rom_image)
+        # Game Pak ROM is read-only for the GBA CPU (stores are ignored).
+        # Python mem_write above bypasses protection, so images can still be
+        # prepared; runtime stores hit _hook_rom_write_prot and are dropped.
+        uc.mem_protect(ROM_BASE, ROM_SIZE * 3, UC_PROT_READ | UC_PROT_EXEC)
         self.rom_image = rom_image
 
     def _reset_state(self):
@@ -286,6 +295,21 @@ class Gba:
                     begin=0x03007FF8, end=0x03007FFF)
         uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED |
                     UC_HOOK_MEM_FETCH_UNMAPPED, self._hook_unmapped)
+        # GBA BIOS and Game Pak ROM are read-only: ignore CPU writes like the
+        # real hardware instead of letting them modify the ROM image.
+        uc.hook_add(UC_HOOK_MEM_WRITE_PROT, self._hook_rom_write_prot,
+                    begin=BIOS_BASE, end=BIOS_BASE + BIOS_SIZE - 1)
+        uc.hook_add(UC_HOOK_MEM_WRITE_PROT, self._hook_rom_write_prot,
+                    begin=ROM_BASE, end=ROM_BASE + ROM_SIZE * 3 - 1)
+
+    def _hook_rom_write_prot(self, uc, access, addr, size, value, ud):
+        # Return True: the access is "handled" (silently dropped) and the CPU
+        # continues with the next instruction, matching GBA ROM semantics.
+        return True
+
+    @staticmethod
+    def _write_ignored(addr):
+        return addr < BIOS_SIZE or (ROM_BASE <= addr < ROM_BASE + ROM_SIZE * 3)
 
     def _hook_unmapped(self, uc, access, addr, size, value, ud):
         pc = uc.reg_read(UC_ARM_REG_PC)
@@ -838,7 +862,8 @@ class Gba:
             pos = 0
             while pos < total:
                 n = min(len(chunk), total - pos)
-                uc.mem_write(dst + pos, chunk[:n])
+                if not self._write_ignored(dst + pos):
+                    uc.mem_write(dst + pos, chunk[:n])
                 pos += n
         else:
             # Forward copy in chunks (GBA CpuSet is a forward copy).
@@ -848,7 +873,8 @@ class Gba:
             while remaining > 0:
                 n = min(step, remaining)
                 data = bytes(uc.mem_read(s, n))
-                uc.mem_write(d, data)
+                if not self._write_ignored(d):
+                    uc.mem_write(d, data)
                 s += n
                 d += n
                 remaining -= n
@@ -1212,7 +1238,8 @@ class Gba:
         try:
             for _ in range(count):
                 data = bytes(uc.mem_read(src, unit))
-                uc.mem_write(dst, data)
+                if not self._write_ignored(dst):
+                    uc.mem_write(dst, data)
                 if sad_ctl == 0:
                     src += unit
                 elif sad_ctl == 1:
