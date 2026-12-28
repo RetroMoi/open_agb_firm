@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "link_proto.h"
+#include "link_rfu.h"
 
 
 #ifdef __cplusplus
@@ -55,13 +56,14 @@ typedef struct
 	uint32_t lastEdge; // Time of the last clock edge.
 	uint32_t timeout;
 	LinkStats stats;
+	LinkRfu *rfu;      // RFU packet relay for LINK_CMD_RFU_SEND/POLL (may be NULL).
 	uint8_t rx[3 + LINK_MAX_PAYLOAD + 2];
 	uint8_t tx[2 + LINK_MAX_PAYLOAD + 2];
 } LinkChannel;
 
 
 
-void linkChannelInit(LinkChannel *const ch, const uint32_t timeout);
+void linkChannelInit(LinkChannel *const ch, const uint32_t timeout, LinkRfu *const rfu);
 
 /**
  * @brief      Runs the state machine. Call this as often as possible.

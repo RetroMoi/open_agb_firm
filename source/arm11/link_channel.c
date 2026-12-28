@@ -96,6 +96,32 @@ static void handleRequest(LinkChannel *const ch)
 			putU32(&payload[16], ch->stats.glitches);
 			outLen = 20;
 			break;
+		case LINK_CMD_RFU_SEND:
+			// [dst_lo, dst_hi, len, data[len]] -> empty response.
+			if(ch->rfu == NULL || len < 4) status = LINK_STATUS_BAD_CMD;
+			else
+			{
+				const unsigned dst  = rx[3] | (unsigned)rx[4]<<8;
+				const unsigned plen = rx[5];
+				if(plen == 0 || plen > LINK_RFU_MAX_PKT || len != 3 + plen) status = LINK_STATUS_BAD_CMD;
+				else if(!linkRfuSendTo(ch->rfu, (uint16_t)dst, &rx[6], plen)) status = LINK_STATUS_RFU_FAIL;
+			}
+			break;
+		case LINK_CMD_RFU_POLL:
+			// Response: [src_lo, src_hi, len, data[len]] or empty when no packet.
+			if(ch->rfu != NULL)
+			{
+				uint16_t src;
+				unsigned plen = 0;
+				if(linkRfuPop(ch->rfu, &src, &payload[3], &plen))
+				{
+					payload[0] = src;
+					payload[1] = src>>8;
+					payload[2] = plen;
+					outLen = 3 + plen;
+				}
+			}
+			break;
 		default:
 			status = LINK_STATUS_BAD_CMD;
 	}
@@ -106,10 +132,11 @@ static void handleRequest(LinkChannel *const ch)
 	ch->cacheValid = (cmd != LINK_CMD_INFO);
 }
 
-void linkChannelInit(LinkChannel *const ch, const uint32_t timeout)
+void linkChannelInit(LinkChannel *const ch, const uint32_t timeout, LinkRfu *const rfu)
 {
 	memset(ch, 0, sizeof(*ch));
 	ch->timeout = timeout;
+	ch->rfu     = rfu;
 }
 
 bool linkChannelStep(LinkChannel *const ch, uint16_t in, const uint32_t now)

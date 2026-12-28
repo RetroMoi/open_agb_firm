@@ -7,8 +7,8 @@ LIBGBA  ?= $(DEVKITPRO)/libgba
 PREFIX  := $(DEVKITARM)/bin/arm-none-eabi-
 ARCH    := -mthumb -mthumb-interwork -mcpu=arm7tdmi
 CFLAGS  := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -I../../include -isystem $(LIBGBA)/include
-SOURCES := $(wildcard source/*.c)
-HEADERS := $(wildcard source/*.h) ../../include/link_proto.h
+SOURCES := $(wildcard source/*.c) ../../source/gba/link7.c
+HEADERS := $(wildcard source/*.h) ../../include/link_proto.h ../../include/link7.h
 
 .PHONY: all clean
 all: linktest.gba

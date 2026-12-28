@@ -19,6 +19,7 @@
  */
 
 #include "types.h"
+#include "link_rfu.h"
 
 
 #ifdef __cplusplus
@@ -44,6 +45,13 @@ void OAF_linkInit(const u16 inputSelect);
 void OAF_linkSetInputState(const u16 pressed);
 
 void OAF_linkExit(void);
+
+// RFU packet relay (wireless adapter emulation). Transports override the weak
+// OAF_linkRfuTransmit()/OAF_linkRfuId() hooks and push received packets with
+// OAF_linkRfuPush().
+u16 OAF_linkRfuId(void);
+bool OAF_linkRfuTransmit(void *ctx, u16 from, u16 to, const void *data, unsigned len);
+void OAF_linkRfuPush(u16 src, const void *data, unsigned len);
 
 #ifdef __cplusplus
 } // extern "C"

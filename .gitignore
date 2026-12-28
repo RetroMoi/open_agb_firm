@@ -24,3 +24,6 @@
 /tools/sio_trap/__pycache__/
 /tools/sio_trap/scan_c_host
 /tools/sio_trap/test_pending_blob.bin
+/tools/emu/__pycache__/
+/tools/emu/liboaf_link.so
+/tools/link_test/rfu_link_test

@@ -66,11 +66,47 @@ dedicada) o cenário `async_025_no_data` falha no emulador com
 atual (`f429378`) passa. O shim de `6e07384` (sem tick no ISR) trava o demo
 no `while (getAsyncState()==WORKING)` antes de completar o 0x25 async.
 
+## Rede wireless (RFU sobre o canal KEYCNT) e dois consoles virtuais
+
+- `virtual_link.py` + `oaf_link_sim.c` (→ `liboaf_link.so`, `build_sim.sh`):
+  cada "console" virtual tem um `VirtualLinkNode` que roda o **código C real
+  do ARM11** (`source/arm11/link_channel.c` + `source/arm11/link_rfu.c`) via
+  ctypes; o `VirtualMedium` roteia pacotes RFU1 (unicast por id de nó,
+  broadcast `0xFFFF`) entre os nós.
+- `gba.py`: quando `link=` é passado, escritas em `KEYCNT` (0x132) alimentam
+  `linkChannelStep` (com o valor atual de `KEYCNT` como `in`) e leituras de
+  `KEYINPUT` (0x130) retornam a override `pad_val` enquanto o frame do canal
+  está ativo (igual ao `OAF_link` no hardware); tick periódico a cada 2048
+  ciclos para timeouts.
+- Lado GBA (shim): `shim/source/rfu_net.c` implementa `rfu_net_send()` /
+  `rfu_net_poll()` sobre `source/gba/link7.c` (compartilhado com o
+  `gba/linktest`) usando os comandos `LINK_CMD_RFU_SEND` (0x10) e
+  `LINK_CMD_RFU_POLL` (0x11) de `include/link_proto.h`; estado em EWRAM em
+  `SHIM_NET_STATE_OFFSET` (0x1500), handshake `LINK_CMD_INFO`, throttle de
+  poll (~2 ms) e backoff de 0,5 s quando o canal não responde. O
+  `rfu_model.c` chama `rfu_net_poll()` no início de `rfu_process_command()`
+  (além do WAITEVENT do gpSP) para receber broadcasts/pacotes durante
+  comandos de scan/status.
+- `test_wireless.py` — cenários com dois consoles virtuais (host + cliente),
+  5 testes (~40 s): descoberta por broadcast (0x16/0x19/0x1C/0x1D/0x1E →
+  `< [room0.*]`), conexão (0x1F/0x20/0x21 + host 0x1A → `SERVING p0/2` /
+  `CONNECTED p1` slot 0), dados host→cliente (0x24 + Wait 0x27 + 0x26 →
+  `[bytesH] 10`, `[data0..2]`), dados cliente→host (`[bytesC0] 4`,
+  `[data0] 000000A1`) e `0x25` async com peer conectado (cliente recebe os
+  10 bytes e ambos seguem respondendo a comandos sync).
+- `tools/link_test/rfu_link_test.c` (`make test-rfu`): teste host puro dos
+  comandos RFU no `LinkChannel`/`LinkRfu` (unicast, broadcast, retry cache,
+  erros, overflow de fila).
+
 ## Limitações / próximos passos
 
 - Renderização de vídeo não é desenhada (só leitura do tilemap BG0 do
   TextStream); HBlank IRQ/áudio não implementados (não usados pelo demo).
 - Timers: modelo básico sem IRQ de overflow; DMA síncrona imediata
   (VBlank/HBlank deferidos rodam na hora).
-- Próximo: emular o canal KEYCNT (link channel) para testar o transporte RFU
-  com dois "consoles" virtuais / peer virtual e implementar a rede.
+- O transporte físico no 3DS (rádio/Wi-Fi entre dois consoles) ainda não
+  existe: `oaf_link.c` já inicializa o `LinkRfu` e expõe os hooks fracos
+  `OAF_linkRfuTransmit`/`OAF_linkRfuId` e `OAF_linkRfuPush()` para um
+  transporte real; no firmware atual o hook padrão descarta pacotes.
+- Próximo: transporte real (ou bridge dev) para o `LinkRfu`, testes com
+  `LinkWireless_demo`/outros ROMs e mais cenários multi-console.

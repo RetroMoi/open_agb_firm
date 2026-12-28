@@ -62,7 +62,7 @@ int main(int argc, char *argv[])
 	uint32_t resAddr = 0;
 
 	static LinkChannel ch;
-	linkChannelInit(&ch, TIMEOUT);
+	linkChannelInit(&ch, TIMEOUT, NULL);
 	srand(1);
 	uint16_t wire = 0x3FF, lastIn = 0;
 	uint32_t state = 0;

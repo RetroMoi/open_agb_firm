@@ -342,6 +342,12 @@ static s32 rfu_process_command(void)
 {
 	u32 i, j, cnt = 0;
 
+	// Drain packets that arrived from peers before evaluating the command, so
+	// status/scan/data commands observe fresh peer state (broadcasts,
+	// connection requests, queued data). rfu_net_poll() is internally
+	// throttled and time-bounded.
+	rfu_net_poll();
+
 	switch (rfu_cmd)
 	{
 		case RFU_CMD_INIT1:
@@ -506,9 +512,7 @@ static s32 rfu_process_command(void)
 				memcpy(rfu_tx_buf.buf, &rfu_buf[1],
 				       MIN(rfu_plen - 1u, sizeof(rfu_tx_buf.buf) / sizeof(u32)) * sizeof(u32));
 			}
-			if (rfu_cmd == RFU_CMD_SEND_DATA)
-				break;
-			/* fallthrough */
+			/* fallthrough */ // gpSP: both SendData and SendDataAndWait transmit now.
 		case RFU_CMD_RTX_WAIT:
 			if (rfu_state == RFU_STATE_HOST)
 			{
@@ -989,7 +993,10 @@ static void rfu_receive(const u8 *buf8, unsigned len, u16 client_id)
 
 void rfu_net_receive(const void *buf, unsigned len, u16 client_id)
 {
-	if (len >= 12 && client_id < MAX_RFU_PEERS && upack32((const u8*)buf) == NET_RFU_HEADER)
+	// Network node ids are opaque 16-bit values (0 = invalid, 0xFFFF =
+	// broadcast, never a sender). The model only compares/stores them.
+	if (len >= 12 && client_id != 0u && client_id != 0xFFFFu &&
+	    upack32((const u8*)buf) == NET_RFU_HEADER)
 		rfu_receive((const u8*)buf, len, client_id);
 }
 

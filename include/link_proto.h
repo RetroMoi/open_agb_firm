@@ -57,11 +57,18 @@
 #define LINK_CMD_INFO         (0x01u) // Returns magic[4], version, 3 reserved bytes. Resets seq tracking.
 #define LINK_CMD_ECHO         (0x02u) // Returns the request payload.
 #define LINK_CMD_STATS        (0x03u) // Returns 5 u32: frames, crcErrors, timeouts, aborts, glitches.
+#define LINK_CMD_RFU_SEND     (0x10u) // RFU1 packet send: [dst_lo, dst_hi, len, data[len]]. Empty response.
+#define LINK_CMD_RFU_POLL     (0x11u) // RFU1 packet receive: response [src_lo, src_hi, len, data[len]] or empty.
+
+// RFU over the link channel (see link_rfu.h): the payloads of RFU packets are
+// the network packets of the wireless adapter model (max 104 bytes).
+#define LINK_RFU_MAX_PKT      (104u)
 
 // Response status.
 #define LINK_STATUS_OK        (0x00u)
 #define LINK_STATUS_BAD_CRC   (0xE1u)
 #define LINK_STATUS_BAD_CMD   (0xE2u)
+#define LINK_STATUS_RFU_FAIL  (0xE3u) // RFU packet not accepted by the transport.
 
 #define LINK_CRC_INIT         (0xFFFFu)
 

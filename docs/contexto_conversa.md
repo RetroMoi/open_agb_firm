@@ -101,10 +101,42 @@ Consequências práticas (seguir sempre):
     está 100% no emulador.**
   - Rodar: `wsl -d Ubuntu -u root -- bash /mnt/c/Users/santa/open_agb_firm/tools/emu/run_tests.sh`
     (ou `bash tools/emu/setup_env.sh` p/ preparar deps).
-  - Próximo: transporte RFU (rfu_net_send/rfu_net_poll) pelo canal KEYCNT +
-    ARM11, e no emulador emular o canal KEYCNT / relay virtual para testar
-    dois "consoles" (host + cliente) e a comunicação wireless de ponta a ponta
-    (Broadcast/Connect/SendData/ReceiveData/Wait), depois LinkWireless_demo.
+  - **REDE RFU IMPLEMENTADA E VALIDADA NO EMULADOR (28/12 ~06:50)**:
+    - `include/link_proto.h`: novos comandos `LINK_CMD_RFU_SEND (0x10)` (req:
+      `[dst_lo,dst_hi,len,data]`, resp vazia, status `OK`/`RFU_FAIL`) e
+      `LINK_CMD_RFU_POLL (0x11)` (resp `[src_lo,src_hi,len,data]` ou vazia);
+      `LINK_RFU_MAX_PKT=104`, `LINK_STATUS_RFU_FAIL=0xE3`.
+    - `include/link_rfu.h` + `source/arm11/link_rfu.c`: `LinkRfu` (fila SPSC de
+      16 pacotes, `linkRfuPush/Pop/SendTo`, stats), callbacks de transporte.
+    - `source/arm11/link_channel.c/.h`: `LinkChannel` ganhou `LinkRfu *rfu`;
+      `linkChannelInit(ch, timeout, rfu)`; handlers dos comandos RFU.
+    - `source/arm11/oaf_link.c/.h`: `g_rfu` (id/hook fraco `OAF_linkRfuId`,
+      TX fraco `OAF_linkRfuTransmit`, RX `OAF_linkRfuPush`), init antes do
+      core1. Firmware compila: **145.408 bytes (28/12 06:45)**, shim blob
+      **13.340 bytes**.
+    - `source/gba/link7.c` + `include/link7.h` (movidos de gba/linktest,
+      compartilhados com o shim); `shim/source/rfu_net.c`: `rfu_net_send/poll`
+      sobre link7 + comandos RFU; estado em `SHIM_NET_STATE_OFFSET=0x1500`
+      (assert de tamanho); handshake INFO, poll throttle ~2ms, backoff 0,5s
+      sem canal; `rfu_model.c`: `rfu_net_poll()` no início de
+      `rfu_process_command()`, client_id 16-bit (só !=0/!=0xFFFF) e removido
+      o `break` indevido em `RFU_CMD_SEND_DATA` (0x24 agora transmite como no
+      gpSP).
+    - Emulador: `tools/emu/oaf_link_sim.c` + `virtual_link.py`
+      (`liboaf_link.so` com o C real do ARM11 via ctypes; `VirtualMedium`
+      roteia unicast/broadcast) + gancho KEYCNT/KEYINPUT/override no
+      `gba.py`; `tools/emu/test_wireless.py`: **5/5 cenários passando com dois
+      consoles virtuais**: broadcast/descoberta (`room0` 7FFF/LinkConnection/
+      Demo), conexão (`SERVING p0/2` + `client0 F42B`; `CONNECTED p1` slot
+      0), dados host→cliente (0x24 + Wait 0x27 + 0x26: bytesH 10, data0..2
+      1/2/3), dados cliente→host (bytesC0 4, data0 A1), 0x25 async com peer
+      conectado (cliente recebe dados; sync segue ok). `test_demo.py` 6/6
+      continua passando. Host test puro `tools/link_test/rfu_link_test.c`
+      (`make test-rfu`) passa.
+    - Rodar tudo: `wsl ... bash tools/emu/run_tests.sh` (ou `setup_env.sh`
+      p/ preparar deps). Ainda falta: transporte físico (rádio/Wi-Fi) no 3DS
+      — o firmware já tem os hooks (`OAF_linkRfuTransmit` fraco descarta);
+      validar `LinkWireless_demo`/outros ROMs e mais cenários multi-console.
 - **Plano técnico imediato**: (a) corrigir a pilha: pilha dedicada do shim em
   EWRAM (`SHIM_STATE_SIZE` 0x2000→0x1800; pilha 2 KiB em
   `0x0203F800..0x0203FFFF`, topo `0x02040000`; static asserts de tamanho);

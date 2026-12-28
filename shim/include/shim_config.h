@@ -39,6 +39,7 @@ typedef int32_t  s32;
 #define SHIM_STACK_TOP        (SHIM_STACK_BASE + SHIM_STACK_SIZE) // 0x02040000
 #define SHIM_STATE_MAGIC      0x4D494853u // "SHIM"
 #define SHIM_RFU_STATE_OFFSET 0x00000100u // RfuState starts here (SioState at base).
+#define SHIM_NET_STATE_OFFSET 0x00001500u // RfuNetState (link channel network transport).
 
 #define SHIM_MAGIC            0x5346414Fu // "OAFS"
 #define SHIM_VERSION          1u

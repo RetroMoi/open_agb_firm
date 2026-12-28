@@ -29,12 +29,29 @@
 #define FRAME_TIMEOUT   (CPU_FREQ / 1000 * 50) // 50 ms in CPU cycles.
 #define IDLE_SLEEP_US   (20u)
 
+// Local RFU node id. Unique per console is only required once a real network
+// transport (multiple consoles) is active; keep it simple/valid for now.
+__attribute__((weak)) u16 OAF_linkRfuId(void)
+{
+	return 1;
+}
+
 
 static LinkChannel g_channel; // Only accessed by core 1.
+static LinkRfu g_rfu;         // RFU packet relay (channel commands 0x10/0x11).
 static u16 g_inputSelect = 0;
 static volatile u16 g_pressed = 0;
 static volatile bool g_stop = false;
 static volatile bool g_running = false;
+
+// Transport TX hook: the physical network medium plugs in here (weak default
+// just drops the packet; the RFU protocol handles losses). Called from core 1.
+__attribute__((weak)) bool OAF_linkRfuTransmit(void *const ctx, const u16 from, const u16 to,
+                                               const void *const data, const unsigned len)
+{
+	(void)ctx; (void)from; (void)to; (void)data; (void)len;
+	return false;
+}
 
 
 
@@ -60,7 +77,7 @@ static void linkCore1Main(void)
 
 	// Core 1 has its own cycle counter.
 	__setPmnc(PM_CCNT_RST | PM_CCNT_NODIV | PM_EN);
-	linkChannelInit(ch, FRAME_TIMEOUT);
+	linkChannelInit(ch, FRAME_TIMEOUT, &g_rfu);
 
 	while(!g_stop)
 	{
@@ -101,7 +118,13 @@ void OAF_linkInit(const u16 inputSelect)
 	g_pressed     = 0;
 	g_stop        = false;
 	g_running     = true;
+	linkRfuInit(&g_rfu, OAF_linkRfuId(), OAF_linkRfuTransmit, NULL);
 	__systemBootCore1(linkCore1Main);
+}
+
+void OAF_linkRfuPush(const u16 src, const void *const data, const unsigned len)
+{
+	linkRfuPush(&g_rfu, src, data, len);
 }
 
 void OAF_linkSetInputState(const u16 pressed)

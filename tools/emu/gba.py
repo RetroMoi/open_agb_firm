@@ -136,11 +136,14 @@ def build_bios_image(handler_addr: int) -> bytes:
 
 class Gba:
     def __init__(self, rom_image: bytes, handler_addr: int = 0x09F00020,
-                 trace_swi: bool = False, trace_io: bool = False):
+                 trace_swi: bool = False, trace_io: bool = False, link=None):
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         self.trace_swi = trace_swi
         self.trace_io = trace_io
         self.handler_addr = handler_addr
+        # Optional virtual ARM11 link channel node (tools/emu/virtual_link.py).
+        self.link = link
+        self._next_link_tick = 0
 
         self._map_memory(rom_image)
         self._reset_state()
@@ -416,6 +419,9 @@ class Gba:
 
     def _hook_block(self, uc, addr, size, ud):
         self.block_count += 1
+        if self.link is not None and self.cycles >= self._next_link_tick:
+            self._next_link_tick = self.cycles + 2048
+            self.link.tick(self.cycles, self.keycnt)
         if self.sleep is not None and addr == self.sleep['pc']:
             self._handle_sleep_at_pc(addr)
             return
@@ -848,7 +854,10 @@ class Gba:
         if off <= 0x12B and off + size > 0x128:
             overlay(0x128, struct.pack('<H', self.sio_siocnt & 0xFFFF))
         if off <= 0x131 and off + size > 0x130:
-            overlay(0x130, struct.pack('<H', 0x3FF & ~self.keys))
+            keys_val = 0x3FF & ~self.keys
+            if self.link is not None and self.link.active:
+                keys_val = self.link.out & 0x3FF
+            overlay(0x130, struct.pack('<H', keys_val))
         if off <= 0x203 and off + size > 0x202:
             overlay(0x202, struct.pack('<H', self.if_ & 0xFFFF))
         # Timer counters (dynamic).
@@ -913,6 +922,8 @@ class Gba:
             return
         if off == 0x132:
             self.keycnt = val
+            if self.link is not None:
+                self.link.on_keycnt(val & 0x3FF, self.cycles)
             return
         if off == 0x134:
             self.sio_rcnt = val

@@ -9,11 +9,11 @@ PREFIX  := $(DEVKITARM)/bin/arm-none-eabi-
 ARCH    := -mcpu=arm7tdmi -marm -mthumb-interwork
 CFLAGS  := $(ARCH) -std=c99 -O2 -Wall -Wextra -Wno-missing-field-initializers \
            -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
-           -Iinclude
+           -Iinclude -I../include
 ASFLAGS := $(ARCH) -g -x assembler-with-cpp
 LDFLAGS := -nostdlib -Wl,-T,shim.ld -Wl,--gc-sections -Wl,-Map,shim.map
-SRCS    := source/shim_main.c source/sio_model.c source/rfu_model.c source/shim_libc.c
-OBJS    := $(patsubst source/%.c,build/%.o,$(SRCS)) build/shim_entry.o
+SRCS    := source/shim_main.c source/sio_model.c source/rfu_model.c source/rfu_net.c source/shim_libc.c
+OBJS    := $(patsubst source/%.c,build/%.o,$(SRCS)) build/link7.o build/shim_entry.o
 
 .PHONY: all clean
 all: shim_blob.h
@@ -22,6 +22,9 @@ build:
 	mkdir -p build
 
 build/%.o: source/%.c | build
+	$(PREFIX)gcc $(CFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+
+build/link7.o: ../source/gba/link7.c ../include/link7.h ../include/link_proto.h | build
 	$(PREFIX)gcc $(CFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
 
 build/shim_entry.o: source/shim_entry.s | build
