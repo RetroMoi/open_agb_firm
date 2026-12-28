@@ -600,12 +600,35 @@ Consequências práticas (seguir sempre):
           de ROM no open_agb_firm — precisa de ROM de probe no hardware
           (escrever/ler um padrão em `0x09F20000` e mostrar PASS/FAIL na
           tela); alternativa: reduzir/realocar a área do shim.
+        - **Stress do R com fila LinkRfu cheia (cenário dos logs de 18:42)**:
+          no emulador (2 consoles virtuais, LinkWireless_demo), host em
+          `Listening...` por 600 frames em lockstep com o cliente parado no
+          menu → `client stats: recv=16, dropped=4, queued=16` (fila cheia,
+          igual ao log real `recv=28 drop=345 q=16`). Ao pressionar **R** no
+          cliente: os 16 pacotes enfileirados são drenados no início do
+          comando RFU, a busca termina (`Press START to connect`, servidor
+          listado), `START` conecta os dois (`Player #0/#1 (2 total)`) e `A`
+          sincroniza `p1: 11 → 12`; sem erros de protocolo. Script temporário
+          de validação (não faz parte da suíte padrão por levar ~94 s):
+          `AppData/Local/Temp/opencode/stress_qfull_R.py` (lógica equivalente
+          pode ser adicionada depois).
       - **Novo firmware (ARM7TDMI fix)**: `open_agb_firm.firm` **161.792 bytes
-        (28/12 19:28:39)**, SHA-256
+        (28/12 19:28:39; rebuild limpo às 20:03 gerou SHA-256 idêntico)**,
+        SHA-256
         `3CC1D88775191B940D44A9DFD26AF6FB93B931D9EC3B9BBE122157B74962BACA`;
-        `shim/shim.bin` **14.164 bytes**. Suíte completa passando (`shim`
-        host, `link_test` rfu/ir, emulador `6/6`, `5/5`, `1/1`, IR `1/1`,
-        ARM7TDMI hazards).
+        `shim/shim.bin` **14.164 bytes** (SHA-256
+        `1CA85EE78A670C8E5EA1A92D2983B546DC34729B04A1AB6DBC6AD8ABB999498C`).
+        O blob embutido no firmware foi conferido em `0x20A18` (header v1,
+        handler `09F00020`, `blobSize=14164`, corpo idêntico ao `shim.bin`).
+        Suíte completa passando (`shim` host, `link_test` rfu/ir, emulador
+        `6/6`, `5/5`, `1/1`, IR `1/1`, ARM7TDMI hazards).
+      - **Probe de cave FCRAM (`tools/probe/cave_probe/cave_probe.gba`,
+        56.332 bytes, commit `090720f`)**: testa escrita/leitura de 32/16/8
+        bits em `0x09F60000`, `0x09F70000`, `0x09F80000`, `0x09FFFF00` e
+        salva `CaveProbeResult` na SRAM (`read_cave_sav.py` lê o `.sav`).
+        Resultado no hardware decide se o estado+pilha do shim pode sair da
+        EWRAM para a cave FCRAM (eliminando a colisão com jogos comerciais).
+        No emulador (ROM read-only por fidelidade) dá `NO`/`sram_ok=1`.
   - **Validação física pendente (requer usuário)**: copiar
     `open_agb_firm.firm` para o SD (backup do anterior), config
     `[advanced] wirelessShim=true` (implica `linkChannel=true`) e
