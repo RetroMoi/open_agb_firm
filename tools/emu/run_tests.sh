@@ -10,7 +10,8 @@
 # Usage: bash tools/emu/run_tests.sh [-k filter] [-v]
 set -e
 cd "$(dirname "$0")"
-[ -f liboaf_link.so ] || bash build_sim.sh
+# Always rebuild so the ctypes shim reflects the current ARM11 C sources.
+bash build_sim.sh >/dev/null
 python3 test_demo.py "$@"
 python3 test_wireless.py "$@"
 python3 test_linkwireless.py "$@"
