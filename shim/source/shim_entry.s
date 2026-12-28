@@ -30,12 +30,21 @@
  *     - the first instruction of both paths only pushes 8 bytes (r0, r1) on
  *       the current exception stack; 8 B always fit in sp_svc above the BIOS
  *       SWI frame (64 - 16 - 8 = 40 B free) and in sp_irq;
+ *     - the trap path uses 12 B on sp_svc (saved r0, r1 + one word for the
+ *       caller LR read with STM^), still fitting above the BIOS SWI frame
+ *       (64 - 16 - 12 = 36 B free);
  *     - all remaining caller registers (r2-r12, lr) and the full trap frame
  *       are saved on the dedicated shim stack in EWRAM
  *       (SHIM_STACK_BASE..SHIM_STACK_TOP, see shim_config.h), where the C
  *       code also runs;
  *     - sp_svc and sp_irq are restored to their exact entry values before
  *       returning or forwarding to the BIOS.
+ *   Trap frame: frame[0..12] = r0..r12, frame[13] = caller LR (user bank, as
+ *   seen by SYSTEM/USER-mode code). LR_svc (the SWI return address) is kept
+ *   separately in the shim frame because trapped ARM instructions can use r14
+ *   as a data register (e.g. `ldr lr, [r4]` with r4 = SIO base, as in some
+ *   commercial games): STM^/LDM^ access the user-bank LR from SVC mode, and
+ *   the return goes through LR_svc via `movs pc, lr`.
  *   Only one shim frame can be active at a time: SWI entry runs in SVC mode
  *   and IRQ entry in IRQ mode, both with IRQs masked (CPSR.I=1) until the
  *   handler returns, and the shim C code never calls SWI.
@@ -89,13 +98,20 @@ shimSwiTrap:
 @ Trap (SWI imm8 >= 0x80): build the caller frame on the shim stack, leaving
 @ sp_svc (and any BIOS SWI frame above it) untouched.
 .Ltrap:
-	mov  r0, sp               @ r0 = old sp_svc (points to saved r0, r1)
+	@ sp_svc = X-8, pointing at the saved caller r0, r1; r0, r1 are scratch.
+	stmdb sp!, {lr}^          @ sp_svc = X-12; [X-12] = caller LR (user bank)
+	mov  r0, sp               @ r0 = X-12 (SVC scratch base)
+	mov  r1, lr               @ r1 = LR_svc = SWI return address
 	ldr  sp, .Lshim_stack_top @ switch to dedicated EWRAM shim stack
-	sub  sp, sp, #60          @ 15 words: frame[0..13] + saved old sp_svc
-	str  r0, [sp, #56]        @ [sp+56] = old sp_svc
-	ldr  r1, [r0, #0]         @ caller r0
+	sub  sp, sp, #64          @ 16 words: r0..r12, LR, return addr, old sp_svc
+	str  r1, [sp, #56]        @ [sp+56] = SWI return address (LR_svc)
+	add  r1, r0, #12          @ r1 = X (entry sp_svc)
+	str  r1, [sp, #60]        @ [sp+60] = entry sp_svc
+	ldr  r1, [r0, #0]         @ caller LR (user bank)
+	str  r1, [sp, #52]        @ frame[13] = caller LR
+	ldr  r1, [r0, #4]         @ caller r0
 	str  r1, [sp, #0]
-	ldr  r1, [r0, #4]         @ caller r1
+	ldr  r1, [r0, #8]         @ caller r1
 	str  r1, [sp, #4]
 	str  r2, [sp, #8]
 	str  r3, [sp, #12]
@@ -108,19 +124,15 @@ shimSwiTrap:
 	str  r10, [sp, #40]
 	str  r11, [sp, #44]
 	str  r12, [sp, #48]
-	str  lr, [sp, #52]
-	mov  r0, sp               @ arg0 = &frame (frame[0..12]=r0..r12, [13]=lr)
+	mov  r0, sp               @ arg0 = &frame (frame[0..12]=r0..r12, [13]=LR)
 	mrs  r1, spsr             @ arg1 = caller CPSR
 	bl   shimTrapC            @ C extracts the site index from LR/SPSR
-	ldr  lr, [sp, #52]        @ restore caller LR
-	ldr  r0, [sp, #56]        @ r0 = old sp_svc (points to scratch pair)
-	ldr  r1, [sp, #0]         @ emulated instruction result: r0
-	str  r1, [r0, #0]         @ update scratch pair with final r0
-	ldr  r1, [sp, #4]         @ emulated instruction result: r1
-	str  r1, [r0, #4]         @ update scratch pair with final r1
-	ldmib sp, {r1-r12}        @ restore final r1..r12 from frame[1..12]
-	mov  sp, r0               @ back to the scratch pair on sp_svc
-	pop  {r0, r1}             @ final r0, r1; sp_svc = entry value
+	@ Restore caller r0..r12 and LR (user bank) in one LDM^; then return
+	@ through LR_svc, restoring sp_svc to its entry value.
+	ldmia sp, {r0-r12, lr}^   @ caller r0..r12 + LR_usr; sp (F) unchanged
+	add  sp, sp, #56          @ SVC sp -> &return address on shim stack
+	ldr  lr, [sp], #4         @ LR_svc = SWI return address; sp += 4
+	ldr  sp, [sp]             @ sp_svc = entry sp_svc (X = F-? saved)
 	movs pc, lr               @ return restoring caller CPSR/flags
 
 @ ---------------------------------------------------------------------------

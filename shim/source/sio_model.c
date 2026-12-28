@@ -551,6 +551,27 @@ static void memWrite(u32 addr, u32 size, u32 value)
 // ---------------------------------------------------------------------------
 // Trapped instruction emulation.
 // ---------------------------------------------------------------------------
+// Trap frame layout: frame[0..12] = r0..r12, frame[13] = caller LR (user-bank
+// r14), frame[14] = SWI return address (LR_svc), frame[15] = shim scratch
+// (saved sp_svc). Map ARM register numbers to frame slots: r14 (LR) aliases
+// frame[13]. LR is a valid Rd/Rm operand for ARM load/store instructions
+// (e.g. commercial games do `ldr lr, [r4]` with r4 = SIO base); indexing
+// frame[14] would write past the register slots (the return address slot in
+// the shim frame, corrupting the return path). r13 (SP) and r15 (PC) are not
+// valid data operands for trapped SIO accesses: ignore writes and read as 0.
+static inline u32 regGet(const u32 *const regs, const u32 r)
+{
+	if(r <= 12u) return regs[r];
+	if(r == 14u) return regs[13];
+	return 0u;
+}
+
+static inline void regSet(u32 *const regs, const u32 r, const u32 v)
+{
+	if(r <= 12u) regs[r] = v;
+	else if(r == 14u) regs[13] = v;
+}
+
 static void thumbExec(u32 *const regs, u16 insn, u32 siteAddr)
 {
 	if ((insn & 0xF800u) == 0x4800u)
@@ -625,7 +646,7 @@ static void armExec(u32 *const regs, u32 insn, u32 siteAddr)
 		const u32 L = (insn >> 20) & 1u;
 		const u32 rn = (insn >> 16) & 0xFu;
 		const u32 rd = (insn >> 12) & 0xFu;
-		const u32 base = regs[rn];
+		const u32 base = regGet(regs, rn);
 
 		u32 offset;
 		if (!I)
@@ -636,22 +657,22 @@ static void armExec(u32 *const regs, u32 insn, u32 siteAddr)
 			const u32 type = (insn >> 5) & 3u;
 			u32 amount;
 			if (insn & 0x10u)
-				amount = regs[(insn >> 8) & 0xFu] & 0xFFu;
+				amount = regGet(regs, (insn >> 8) & 0xFu) & 0xFFu;
 			else
 				amount = (insn >> 7) & 0x1Fu;
-			offset = armShift(regs[rm], type, amount);
+			offset = armShift(regGet(regs, rm), type, amount);
 		}
 
 		const u32 newBase = U ? (base + offset) : (base - offset);
 		const u32 addr = P ? newBase : base;
 		if (!P || W)
-			regs[rn] = newBase;
+			regSet(regs, rn, newBase);
 
 		const u32 size = B ? 1u : 4u;
 		if (L)
-			regs[rd] = memRead(addr, size, false);
+			regSet(regs, rd, memRead(addr, size, false));
 		else
-			memWrite(addr, size, regs[rd]);
+			memWrite(addr, size, regGet(regs, rd));
 		return;
 	}
 
@@ -666,7 +687,7 @@ static void armExec(u32 *const regs, u32 insn, u32 siteAddr)
 		const u32 rn = (insn >> 16) & 0xFu;
 		const u32 rd = (insn >> 12) & 0xFu;
 		const u32 op = (insn >> 5) & 3u; // 1=H, 2=SB, 3=SH
-		const u32 base = regs[rn];
+		const u32 base = regGet(regs, rn);
 
 		// ARM encoding of extra loads/stores: I (bit 22) == 1 means immediate
 		// offset (immH:immL) and I == 0 means register offset (Rm).
@@ -674,12 +695,12 @@ static void armExec(u32 *const regs, u32 insn, u32 siteAddr)
 		if (I)
 			offset = (((insn >> 8) & 0xFu) << 4) | (insn & 0xFu);
 		else
-			offset = regs[insn & 0xFu];
+			offset = regGet(regs, insn & 0xFu);
 
 		const u32 newBase = U ? (base + offset) : (base - offset);
 		const u32 addr = P ? newBase : base;
 		if (!P || W)
-			regs[rn] = newBase;
+			regSet(regs, rn, newBase);
 
 		if (L)
 		{
@@ -687,10 +708,10 @@ static void armExec(u32 *const regs, u32 insn, u32 siteAddr)
 			if (op == 1u)      v = memRead(addr, 2u, false);
 			else if (op == 2u) v = memRead(addr, 1u, true);
 			else               v = memRead(addr, 2u, true);
-			regs[rd] = v;
+			regSet(regs, rd, v);
 		}
 		else if (op == 1u)
-			memWrite(addr, 2u, regs[rd]);
+			memWrite(addr, 2u, regGet(regs, rd));
 		return;
 	}
 
@@ -701,10 +722,10 @@ static void armExec(u32 *const regs, u32 insn, u32 siteAddr)
 		const u32 rd = (insn >> 12) & 0xFu;
 		const u32 rm = insn & 0xFu;
 		const u32 size = (insn & 0x00400000u) ? 1u : 4u;
-		const u32 addr = regs[rn];
+		const u32 addr = regGet(regs, rn);
 		const u32 old = memRead(addr, size, false);
-		memWrite(addr, size, regs[rm]);
-		regs[rd] = old;
+		memWrite(addr, size, regGet(regs, rm));
+		regSet(regs, rd, old);
 		return;
 	}
 }
@@ -744,7 +765,7 @@ void shim_sio_site(u32 imm, u32 *frame, u32 spsr)
 		{
 			// Class-indexed trap: the opcode itself identifies the unique
 			// original instruction, so no runtime address lookup is needed.
-			const u32 lr = frame[13];
+			const u32 lr = frame[14]; // SWI return address (LR_svc)
 			if(thumb)
 			{
 				const u32 classId = imm - SHIM_SWI_BASE;
@@ -772,7 +793,7 @@ void shim_sio_site(u32 imm, u32 *frame, u32 spsr)
 			{
 				const ShimSiteV2 *const thumbArr = (const ShimSiteV2*)(tblBase + sizeof(ShimSiteTableHeader));
 				const ShimSiteV2 *const armArr = thumbArr + hdr->countThumb;
-				const u32 lr = frame[13];
+				const u32 lr = frame[14]; // SWI return address (LR_svc)
 				const u32 insnAddr = thumb ? ((lr & ~1u) - 2u) : (lr - 4u);
 				u32 orig = 0;
 				if(thumb)

@@ -10,13 +10,14 @@
 #include "shim_config.h"
 #include "sio_model.h"
 
-// frame[0..12] = caller r0..r12, frame[13] = caller LR at SWI entry.
+// frame[0..12] = caller r0..r12, frame[13] = caller LR (user bank data
+// register r14), frame[14] = SWI return address (LR_svc at trap entry).
 // The SWI opcode itself gives the 8-bit trap number (shifted by the
 // trampoline to 0x80..0xFF in the site table indexing range).
 void shimTrapC(u32 *frame, u32 spsr)
 {
 	u32 imm;
-	const u32 lr = frame[13];
+	const u32 lr = frame[14];
 	if(spsr & 0x20u) // Thumb: SWI at (LR & ~1) - 2, imm8 in bits 0-7.
 		imm = *((const volatile u16*)(uintptr_t)((lr & ~1u) - 2u)) & 0xFFu;
 	else             // ARM: SWI at LR - 4, number in bits 16-23.

@@ -95,10 +95,12 @@ BIOS_SWI_DISPATCH = 0x140
 BIOS_IRQ_DISPATCH = 0x128
 
 
-def build_bios_image(handler_addr: int) -> bytes:
+def build_bios_image(handler_addr: int, swi_hook: bool = True) -> bytes:
     """16 KiB BIOS stub mimicking open_agb_firm's persistent vector overlay
     after LGY_setGbaSwiHook(handler_addr) (libn3ds source/arm9/lgy7_code.s +
-    lgy9.c) plus the GBA BIOS SWI (0x140) / IRQ (0x128) dispatchers."""
+    lgy9.c) plus the GBA BIOS SWI (0x140) / IRQ (0x128) dispatchers.
+    With swi_hook=False the original overlay vectors are kept (SWI -> 0x140,
+    IRQ -> 0x128, i.e. no shim installed)."""
     img = bytearray(BIOS_SIZE)
     # Default: ARM NOPs so stray jumps don't do damage.
     for off in range(0, BIOS_SIZE, 4):
@@ -107,11 +109,11 @@ def build_bios_image(handler_addr: int) -> bytes:
     vec = [
         0xEA000018,  # 0x00 reset -> BIOS reset path (unused)
         0xEA000004,  # 0x04 undefined
-        0xE59FF00C,  # 0x08 SWI -> ldr pc, [pc, #0x0C] -> slot 0x1C
+        0xE59FF00C if swi_hook else 0xEA00004C,  # 0x08 SWI
         0xE92D1004,  # 0x0C STOP trampoline
         0xEF030000,  # 0x10 SWI 03h
         0xE8BD1004,  # 0x14
-        0xE51FF004,  # 0x18 IRQ -> ldr pc, [pc, #-0x04] -> slot 0x1C
+        0xE51FF004 if swi_hook else 0xEA000042,  # 0x18 IRQ
     ]
     for i, w in enumerate(vec):
         struct.pack_into('<I', img, i * 4, w)
@@ -136,11 +138,13 @@ def build_bios_image(handler_addr: int) -> bytes:
 
 class Gba:
     def __init__(self, rom_image: bytes, handler_addr: int = 0x09F00020,
-                 trace_swi: bool = False, trace_io: bool = False, link=None):
+                 trace_swi: bool = False, trace_io: bool = False, link=None,
+                 swi_hook: bool = True):
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         self.trace_swi = trace_swi
         self.trace_io = trace_io
         self.handler_addr = handler_addr
+        self.swi_hook = swi_hook
         # Optional virtual ARM11 link channel node (tools/emu/virtual_link.py).
         self.link = link
         self._next_link_tick = 0
@@ -163,7 +167,7 @@ class Gba:
     def _map_memory(self, rom_image: bytes):
         uc = self.uc
         uc.mem_map(BIOS_BASE, BIOS_SIZE, UC_PROT_ALL)
-        uc.mem_write(BIOS_BASE, build_bios_image(self.handler_addr))
+        uc.mem_write(BIOS_BASE, build_bios_image(self.handler_addr, self.swi_hook))
         uc.mem_map(EWRAM_BASE, EWRAM_SIZE, UC_PROT_ALL)
         uc.mem_map(IWRAM_BASE, IWRAM_SIZE, UC_PROT_ALL)
         uc.mem_map(ALIAS_BASE, ALIAS_SIZE, UC_PROT_ALL)
@@ -172,10 +176,14 @@ class Gba:
         uc.mem_map(VRAM_BASE, VRAM_SIZE, UC_PROT_ALL)
         uc.mem_map(OAM_BASE, OAM_SIZE, UC_PROT_ALL)
         uc.mem_map(ROM_BASE, ROM_SIZE, UC_PROT_ALL)
+        # Game Pak ROM mirrors at 0x0A000000 and 0x0C000000 (waitstate 1/2).
+        uc.mem_map(ROM_BASE + ROM_SIZE, ROM_SIZE * 2, UC_PROT_ALL)
         uc.mem_map(SRAM_BASE, SRAM_SIZE, UC_PROT_ALL)
         if len(rom_image) > ROM_SIZE:
             raise ValueError('ROM image larger than 32 MiB')
         uc.mem_write(ROM_BASE, rom_image)
+        uc.mem_write(ROM_BASE + ROM_SIZE, rom_image)
+        uc.mem_write(ROM_BASE + ROM_SIZE * 2, rom_image)
         self.rom_image = rom_image
 
     def _reset_state(self):
@@ -199,6 +207,7 @@ class Gba:
         self.line = 0
         self._next_line_cycle = CYCLES_PER_LINE
         self._stop_cycle = None
+        self._next_timer_sync = 0
         self.frame_count = 0
 
         # Interrupt controller.
@@ -269,9 +278,8 @@ class Gba:
         # so hot polling loops (VCOUNT/KEYINPUT) cost no Python callbacks.
         uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_io_write,
                     begin=IO_BASE, end=IO_BASE + IO_SIZE - 1)
-        # Timer counters are the only dynamic registers synced on read.
-        uc.hook_add(UC_HOOK_MEM_READ, self._hook_io_read_timers,
-                    begin=IO_BASE + 0x100, end=IO_BASE + 0x10F)
+        # Timer counters are kept fresh in the mapped I/O page by
+        # _sync_timer_counters() from the block hook (see above).
         uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_alias_write,
                     begin=0x03FFFFF8, end=0x03FFFFFF)
         uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_iwram_biosram_write,
@@ -459,10 +467,29 @@ class Gba:
     # ------------------------------------------------------------------
     # Instruction block hook
     # ------------------------------------------------------------------
+    def _sync_timer_counters(self):
+        # Timer counter reads go through mapped I/O memory, and a read hook
+        # cannot reliably rewrite the value of the access in progress. Push
+        # the current counters into the mapped page periodically so games that
+        # poll timer counters (boot delay loops, etc.) see them advance.
+        uc = self.uc
+        now = self.cycles
+        dirty = False
+        for ch in range(4):
+            ctrl = self.tm_ctrl[ch]
+            if ctrl & 0x80 and not (ctrl & 0x04):
+                v = self._timer_value(ch)
+                uc.mem_write(IO_BASE + 0x100 + ch * 4, struct.pack('<H', v & 0xFFFF))
+                dirty = True
+        self._next_timer_sync = now + 64
+        return dirty
+
     def _hook_block(self, uc, addr, size, ud):
         self.block_count += 1
         if self._io_dirty:
             self._sync_io_mapped()
+        if self.cycles >= self._next_timer_sync:
+            self._sync_timer_counters()
         if self.link is not None and self.cycles >= self._next_link_tick:
             self._next_link_tick = self.cycles + 2048
             self.link.tick(self.cycles, self.keycnt)
@@ -962,14 +989,6 @@ class Gba:
         # dirty so _sync_io_mapped() restores canonical values next block.
         self._io_dirty = True
 
-    def _hook_io_read_timers(self, uc, access, addr, size, value, ud):
-        # Sync the current timer counter values before the read executes.
-        for ch in range(4):
-            toff = 0x100 + ch * 4
-            if addr <= toff + 1 and addr + size > toff:
-                v = self._timer_value(ch)
-                uc.mem_write(IO_BASE + toff, struct.pack('<H', v & 0xFFFF))
-
     def _sync_io_mapped(self):
         """Push canonical dynamic register values into mapped I/O memory."""
         uc = self.uc
@@ -987,6 +1006,11 @@ class Gba:
         uc.mem_write(IO_BASE + 0x200, struct.pack('<H', self.ie & 0xFFFF))
         uc.mem_write(IO_BASE + 0x202, struct.pack('<H', self.if_ & 0xFFFF))
         uc.mem_write(IO_BASE + 0x208, struct.pack('<H', self.ime & 1))
+        # DMAxCNT_H: the emulator clears the enable bit on completion, which
+        # the raw CPU store would otherwise overwrite in mapped memory.
+        for ch in range(4):
+            uc.mem_write(IO_BASE + 0x0B0 + ch * 12 + 10,
+                         struct.pack('<H', self.dma_ctl[ch] & 0xFFFF))
         self._io_dirty = False
 
     def _io_write(self, off, size, value):
@@ -1161,11 +1185,14 @@ class Gba:
                 self.dma_ctl[ch] = val
                 self._set16(off, val)
                 if val & 0x8000:
-                    if ((val >> 12) & 3) == 0:
+                    tw = (val >> 12) & 3
+                    if tw == 0:
                         self._dma_run(ch)
                     else:
-                        # Deferred DMA (VBlank/HBlank): not needed yet; run
-                        # immediately to avoid hanging games that rely on it.
+                        # VBlank/HBlank/special timing: this emulator does not
+                        # schedule deferred DMAs. Run it now for common copies
+                        # (games poll the enable bit waiting for completion),
+                        # then clear the enable bit below.
                         self._dma_run(ch)
                 return
             self._store_bytes(off, 2, val)
@@ -1182,22 +1209,31 @@ class Gba:
         sad_ctl = (ctl >> 7) & 3
         dad_ctl = (ctl >> 5) & 3
         dad_reload = (ctl >> 21) & 3
-        for _ in range(count):
-            data = bytes(uc.mem_read(src, unit))
-            uc.mem_write(dst, data)
-            if sad_ctl == 0:
-                src += unit
-            elif sad_ctl == 1:
-                src -= unit
-            if dad_ctl == 0 or dad_ctl == 3:
-                dst += unit
-            elif dad_ctl == 1:
-                dst -= unit
+        try:
+            for _ in range(count):
+                data = bytes(uc.mem_read(src, unit))
+                uc.mem_write(dst, data)
+                if sad_ctl == 0:
+                    src += unit
+                elif sad_ctl == 1:
+                    src -= unit
+                if dad_ctl == 0 or dad_ctl == 3:
+                    dst += unit
+                elif dad_ctl == 1:
+                    dst -= unit
+        except UcError:
+            # Unmapped/invalid DMA endpoints: abort the transfer silently
+            # (some games poke unused DMA channels with unusual values).
+            pass
         self.dma_sad[ch] = src & 0xFFFFFFFF
         self.dma_dad[ch] = dst & 0xFFFFFFFF
-        if not (ctl & 0x0200):  # not repeating
-            self.dma_ctl[ch] = ctl & ~0x8000
-            self._set16(0x0B0 + ch * 12 + 10, self.dma_ctl[ch])
+        # Complete immediately: clear the enable bit so games polling it for
+        # completion (e.g. 0x040000DE & 0x8000) do not hang, even when the
+        # transfer was aborted above or used weird init values.
+        self.dma_ctl[ch] = ctl & ~0x8000
+        ctl_off = 0x0B0 + ch * 12 + 10
+        self._set16(ctl_off, self.dma_ctl[ch])
+        uc.mem_write(IO_BASE + ctl_off, struct.pack('<H', self.dma_ctl[ch] & 0xFFFF))
 
     # -------------------------- SIO -----------------------------------
     def _sio_write_siocnt(self, val):

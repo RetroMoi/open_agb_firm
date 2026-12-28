@@ -54,7 +54,7 @@ enum { SITE_T_STRH = 0, SITE_T_LDRH, SITE_T_STR, SITE_T_LDR, SITE_T_STR_REG, SIT
        SITE_T_COUNT };
 
 enum { ASITE_STR = 0, ASITE_LDR, ASITE_STRH, ASITE_LDRH, ASITE_LDR_REG, ASITE_STRH_POST,
-       ASITE_LDRSH, ASITE_LDRH_REG, ASITE_COUNT };
+       ASITE_LDRSH, ASITE_LDRH_REG, ASITE_LDR_LR, ASITE_STR_LR, ASITE_COUNT };
 
 static u32 g_regs[16];
 
@@ -82,6 +82,8 @@ static void setupSites(void)
 	t->arm[ASITE_STRH_POST].origInstr = 0xE0C100B2; // strh r0,[r1],#2
 	t->arm[ASITE_LDRSH].origInstr = 0xE1D100F0; // ldrsh r0,[r1,#0]
 	t->arm[ASITE_LDRH_REG].origInstr = 0xE19100B2; // ldrh r0,[r1,r2]
+	t->arm[ASITE_LDR_LR].origInstr = 0xE591E000;   // ldr  lr,[r1,#0]
+	t->arm[ASITE_STR_LR].origInstr = 0xE581E000;   // str  lr,[r1,#0]
 }
 
 static void t16w(u32 addr, u32 val)
@@ -420,6 +422,29 @@ static void testRegisters(void)
 	g_regs[1] = 0x04000120; g_regs[2] = 2;
 	shim_sio_site(SHIM_SWI_BASE + ASITE_LDRH_REG, g_regs, 0x00);
 	CHECK(g_regs[0] == 0x0000FFFF);
+
+	// ARM LR as data operand: `ldr lr,[r1]` must update frame[13] (caller
+	// LR slot) and not write past the 14-word frame (frame[14]/[15] canary).
+	// Seen in commercial games: ldr lr, [r4] with r4 = SIO base.
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[1] = SIODATA;
+	g_regs[13] = 0x11111111;
+	g_regs[14] = 0x22222222;
+	g_regs[15] = 0x33333333;
+	shim_sio_site(SHIM_SWI_BASE + ASITE_LDR_LR, g_regs, 0x00);
+	CHECK(g_regs[13] == 0xFFFF8001);
+	CHECK(g_regs[14] == 0x22222222);
+	CHECK(g_regs[15] == 0x33333333);
+	g_regs[13] = 0xCAFEBABE;
+	shim_sio_site(SHIM_SWI_BASE + ASITE_STR_LR, g_regs, 0x00);
+	CHECK(t32r(SIODATA) == 0xCAFEBABE);
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[1] = SIODATA;
+	g_regs[13] = 0x44444444;
+	g_regs[14] = 0x55555555;
+	shim_sio_site(SHIM_SWI_BASE + ASITE_LDR_LR, g_regs, 0x00);
+	CHECK(g_regs[13] == 0xCAFEBABE);
+	CHECK(g_regs[14] == 0x55555555);
 }
 
 static void testAdapterIdleAndHost(void)
@@ -716,26 +741,26 @@ static void testV2Table(void)
 
 	// Thumb store lookup via LR = insnAddr + 2.
 	memset(g_regs, 0, sizeof(g_regs));
-	g_regs[0] = 0xCAFEBABEu; g_regs[1] = 0x04000120u; g_regs[13] = 0x08001236u;
+	g_regs[0] = 0xCAFEBABEu; g_regs[1] = 0x04000120u; g_regs[14] = 0x08001236u;
 	shim_sio_site(0x80u, g_regs, 0x20u);
 	CHECK(*siodata32State == 0xCAFEBABEu);
 
 	// Thumb load lookup: ldrh r0,[r1] -> low half of siodata32.
 	*siodata32State = 0xAABBCCDDu;
 	memset(g_regs, 0, sizeof(g_regs));
-	g_regs[1] = 0x04000120u; g_regs[13] = 0x08001242u;
+	g_regs[1] = 0x04000120u; g_regs[14] = 0x08001242u;
 	shim_sio_site(0x80u, g_regs, 0x20u);
 	CHECK(g_regs[0] == 0x0000CCDDu);
 
 	// ARM store lookup via LR = insnAddr + 4.
 	memset(g_regs, 0, sizeof(g_regs));
-	g_regs[0] = 0x13572468u; g_regs[1] = 0x04000120u; g_regs[13] = 0x08002004u;
+	g_regs[0] = 0x13572468u; g_regs[1] = 0x04000120u; g_regs[14] = 0x08002004u;
 	shim_sio_site(0x80u, g_regs, 0x00u);
 	CHECK(*siodata32State == 0x13572468u);
 
 	// Unknown instruction address: no emulation, registers untouched.
 	memset(g_regs, 0, sizeof(g_regs));
-	g_regs[0] = 0x11111111u; g_regs[1] = 0x04000120u; g_regs[13] = 0x08001246u;
+	g_regs[0] = 0x11111111u; g_regs[1] = 0x04000120u; g_regs[14] = 0x08001246u;
 	shim_sio_site(0x80u, g_regs, 0x20u);
 	CHECK(*siodata32State == 0x13572468u);
 	CHECK(g_regs[0] == 0x11111111u);
@@ -761,20 +786,20 @@ static void testV3Table(void)
 
 	// Thumb class 0 (SWI 0xDF80, imm 0x80): str r0,[r1].
 	memset(g_regs, 0, sizeof(g_regs));
-	g_regs[0] = 0xCAFEBABEu; g_regs[1] = 0x04000120u; g_regs[13] = 0x08001236u;
+	g_regs[0] = 0xCAFEBABEu; g_regs[1] = 0x04000120u; g_regs[14] = 0x08001236u;
 	shim_sio_site(0x80u, g_regs, 0x20u);
 	CHECK(*siodata32State == 0xCAFEBABEu);
 
 	// Thumb class 1 (SWI 0xDF81, imm 0x81): ldrh r0,[r1].
 	*siodata32State = 0xAABBCCDDu;
 	memset(g_regs, 0, sizeof(g_regs));
-	g_regs[1] = 0x04000120u; g_regs[13] = 0x08001242u;
+	g_regs[1] = 0x04000120u; g_regs[14] = 0x08001242u;
 	shim_sio_site(0x81u, g_regs, 0x20u);
 	CHECK(g_regs[0] == 0x0000CCDDu);
 
 	// Unknown Thumb class (imm 0x82): no emulation, register untouched.
 	memset(g_regs, 0, sizeof(g_regs));
-	g_regs[0] = 0x11111111u; g_regs[1] = 0x04000120u; g_regs[13] = 0x08001246u;
+	g_regs[0] = 0x11111111u; g_regs[1] = 0x04000120u; g_regs[14] = 0x08001246u;
 	shim_sio_site(0x82u, g_regs, 0x20u);
 	CHECK(g_regs[0] == 0x11111111u);
 
@@ -783,7 +808,7 @@ static void testV3Table(void)
 	*insnMem = 0xEF800000u; // class 0
 	memset(g_regs, 0, sizeof(g_regs));
 	g_regs[0] = 0x13572468u; g_regs[1] = 0x04000120u;
-	g_regs[13] = (u32)(uintptr_t)insnMem + 4u;
+	g_regs[14] = (u32)(uintptr_t)insnMem + 4u;
 	shim_sio_site(0x80u, g_regs, 0x00u);
 	CHECK(*siodata32State == 0x13572468u);
 
@@ -791,7 +816,7 @@ static void testV3Table(void)
 	*insnMem = 0xEF800005u;
 	memset(g_regs, 0, sizeof(g_regs));
 	g_regs[0] = 0x22222222u; g_regs[1] = 0x04000120u;
-	g_regs[13] = (u32)(uintptr_t)insnMem + 4u;
+	g_regs[14] = (u32)(uintptr_t)insnMem + 4u;
 	shim_sio_site(0x80u, g_regs, 0x00u);
 	CHECK(*siodata32State == 0x13572468u);
 }

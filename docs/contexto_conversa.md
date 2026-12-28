@@ -423,6 +423,76 @@ Consequências práticas (seguir sempre):
       entrem no `messageLoop` (`Player #0 (2 total)` / `Player #1 (2 total)`,
       `p0: 1`, `p1: 11`) e os contadores sincronizem com A (`p1` 11→12→13,
       `p0` 1→2, `_buffer: 0 (0i, 0f)`), sem travar.
+  - **REVISÃO GERAL / JOGOS COMERCIAIS + REGRESSÃO DO R (28/12 ~11:25)**:
+    - Relato do usuário após o firmware de 10:41: (a) "voltou a dar problema
+      no botão R, travou de novo"; (b) alguns jogos comerciais não rodam com
+      o firmware modificado, enquanto o backup oficial roda normalmente.
+    - **Bug real encontrado nos jogos comerciais (LR em site ARM)**:
+      Pokémon FireRed e Pokémon Emerald têm um site ARM `ldr lr, [r4]`
+      (`0xE594E000`, `r4 = 0x04000120` = SIODATA32) na rotina de
+      inicialização RFU do jogo (ex.: FireRed `0x081DFD44`; Emerald
+      `0x082E35D8`). No shim, `armExec` fazia `regs[rd] = valor`; com
+      `rd = 14` (LR) isso escrevia em `frame[14]` (fora dos 14 words do
+      frame de registradores):
+      - no shim antigo (frame em `sp_svc`), escrevia em `sp_svc+56`
+        (`0x03007FE0`, lixo) e **não atualizava o LR do chamador**;
+      - no shim de 48c1b87 (frame no shim stack), `frame[14]` era o slot
+        `old_sp_svc` → `mov sp, r0` restaurava `sp_svc = 0x80000000` (valor
+        lido de SIODATA32) e o próximo store no par `{r0,r1}` estourava a
+        memória (crash/travamento no boot).
+      - No emulador, FireRed com shim morria em `pc=0x80000000`
+        (`UC_ERR_FETCH_UNMAPPED`) ou no shim com `UC_ERR_WRITE_UNMAPPED`.
+    - **Correção (`shim_entry.s`, `sio_model.c`, `shim_main.c`, `sio_model.h`)**:
+      - Frame de trap agora: `[0..12]=r0..r12`, `[13]=LR do chamador (banco
+        user/system)` lido com `stmdb sp!, {lr}^`, `[14]=endereço de retorno
+        do SWI (LR_svc)`, `[15]=sp_svc de entrada`. Retorno: `ldmia sp,
+        {r0-r12, lr}^` restaura `r0..r12` + LR user, depois carrega LR_svc de
+        `[sp+56]`, restaura `sp_svc` de `[sp+60]` e faz `movs pc, lr`.
+      - `sio_model.c`: `regGet`/`regSet` mapeiam `r14` (LR) para `frame[13]`
+        (nunca para `[14]`/além do frame); `r13`/`r15` como dados são
+        ignorados. `shimTrapC`/`shim_sio_site` usam `frame[14]` como retorno
+        do SWI (decodificação da classe/SWI e PC-relative). Uso de `sp_svc`:
+        12 B no trap (8 B de `{r0,r1}` + 4 B do `stmdb {lr}^`), cabendo acima
+        do frame de 16 B do `swi_vector` da BIOS (64 B totais).
+      - Teste host novo em `shim/test/test_host.c`: `ldr lr,[r1]` / `str
+        lr,[r1]` com canários em `g_regs[14]/[15]` (não podem ser
+        tocados) e verificação de `g_regs[13]`.
+    - **Emulador (`tools/emu/gba.py`)**: melhorias para rodar ROMs comerciais
+      e testar o shim: `Gba(..., swi_hook=False)` (vetores originais sem
+      hook, para comparar com/sem shim); contadores de timer sincronizados na
+      página de I/O mapeada a cada 64 ciclos (`_sync_timer_counters`, resolve
+      loops que fazem polling de TMxCNT_L); DMA com destinos/fontes inválidos
+      ou init `0xB600` não travam mais (try/except + limpeza do bit enable
+      sincronizada em `_sync_io_mapped`); espelhos de ROM em `0x0A000000` e
+      `0x0C000000`. Com isso o FireRed (16 MB) roda no emulador com e sem
+      shim; com o shim corrigido ele passa da inicialização RFU e chega ao
+      mesmo ponto do ROM sem shim (antes crashava em `ldr lr`). A suíte
+      continua passando (`host`, `rfu`/`ir`, `6/6`, `5/5`, `1/1`, IR `1/1`).
+      Ainda faltam recursos do emulador para boot completo de jogos
+      comerciais (ex.: semântica fina de IRQ/SWI em modo IRQ / bancos de
+      registrador em alguns handlers), mas a regressão do LR está coberta.
+    - **Bug de LR também afeta Emerald** (mesmo padrão de código RFU da
+      Nintendo: 1 site `E594E000` em cada). FireRed/Emerald eram provavelmente
+      os "jogos que não rodaram" com o shim ativo (`wirelessShim=true` no
+      config.ini global). FireRed/Emerald não têm RTC; Pokémon Ruby (sem site
+      LR) e demais jogos não executam SIO no boot.
+    - **Novo firmware (LR fix)**: `open_agb_firm.firm` **161.792 bytes
+      (28/12 11:26:32)**, SHA-256
+      `44CE9C8BA2880D737726B8BB30CD0AB9E91F9BB008FF26E9C57FBCB0048919F8`;
+      `shim/shim.bin` **14.156 bytes**.
+    - **Botão R**: o congelamento relatado com o firmware de 10:41 não foi
+      reproduzido no emulador (todos os testes de `linkwireless_demo`/IR
+      passam, inclusive o modelo de pilhas real da BIOS). O shim de 10:41 foi
+      revisado e não tem diferença de comportamento para o LinkWireless_demo
+      além do frame na pilha do shim. Hipóteses a confirmar com log do
+      usuário: (1) foi o mesmo fluxo pós-conexão? (2) host não estava em
+      `Listening...`/IR desalinhado? (3) `ir_debug.txt` mostra `link.frames`
+      avançando ou congelado? Pedir: telas exatas dos dois 3DS, passo em que
+      parou, e copiar `ir_debug.txt` dos dois (de preferência 2 cópias com
+      ~5 s de intervalo durante o travamento). Se `link.frames` ficar
+      congelado no host/cliente, o GBA travou em IRQ/loop; se avançar, o GBA
+      está rodando e o problema é IR/protocolo; se `ir.rxBytes` não crescer,
+      é alinhamento/IR.
   - **Validação física pendente (requer usuário)**: copiar
     `open_agb_firm.firm` para o SD (backup do anterior), config
     `[advanced] wirelessShim=true` (implica `linkChannel=true`) e

@@ -21,7 +21,11 @@ wireless entre dois "consoles" virtuais e o transporte IR real do firmware
     (0x08→0x1C→`shimSwiTrap`, 0x18→0x1C→`shimSwiTrap`), EWRAM 256 KiB,
     IWRAM 32 KiB (com alias `0x03FFFFF8..0x03FFFFFF` ↔ `0x03007FF8..`:
     IFBIOS + vetor de IRQ do usuário), I/O, paleta, VRAM, OAM, janela de ROM
-    de 32 MiB (cave do shim em `0x09F00000`), SRAM.
+    de 32 MiB (cave do shim em `0x09F00000`) com espelhos em `0x0A000000` e
+    `0x0C000000` (Wait State 1/2, usados por jogos comerciais), SRAM.
+    `Gba(..., swi_hook=False)` monta o overlay de vetores original (`SWI ->
+    0x140`, `IRQ -> 0x128`), sem o hook do shim, para comparar ROMs
+    comerciais com/sem shim.
   - BIOS HLE no dispatcher `0x140` (hook): `RegisterRamReset`, `Halt`,
     `IntrWait`/`VBlankIntrWait` (bloqueante via estado de sleep; IFBIOS em
     `0x03007FF8`, IME forçado a 1, limpa flags ao retornar), `Div/DivArm`,
@@ -43,18 +47,24 @@ wireless entre dois "consoles" virtuais e o transporte IR real do firmware
   - Tempo: ciclos ≈ 1 por instrução (custo por bloco), 1232 ciclos/linha,
     228 linhas/frame, VCOUNT, flags/IRQ de VBlank e VCount match.
   - I/O: escritas passam por hook; leituras são servidas da memória mapeada
-    sincronizada por `_io_dirty`/`_sync_io_mapped()` (sem callback de leitura
-    geral; só timers em `0x04000100..0x0400010F`). Timers 0-3 event-driven
+    sincronizada por `_io_dirty`/`_sync_io_mapped()`. Timers 0-3 event-driven
     (prescaler, cascade, reload, IRQ de overflow nos bits 3+ch) — usados pelo
-    Timer3 do `LinkWireless_demo` (~4,6 ms). `BitUnPack` segue o layout do
-    GBATEK (u16 srcLenBytes, u8 srcWidth, u8 dstWidth, u32 bias/bit31).
+    Timer3 do `LinkWireless_demo` (~4,6 ms); os contadores correntes são
+    reescritos na página de I/O mapeada a cada 64 ciclos por
+    `_sync_timer_counters()` (jogos comerciais fazem polling de contador de
+    timer em loops de espera). `BitUnPack` segue o layout do GBATEK (u16
+    srcLenBytes, u8 srcWidth, u8 dstWidth, u32 bias/bit31).
   - Bloco SIO real (`0x04000120..`): modo normal master com timer de
     transferência (8-bit 2 MHz ≈ 67 ciclos, 32-bit 256 kHz ≈ 2097 ciclos) e
     IF7 no término — é o gerador de IRQ usado pelo shim; acessos diretos da
     ROM aos registradores SIO (sites não trapados) passam por esse bloco.
   - `KEYINPUT` (teclado), `KEYCNT` (base para o canal de rede virtual),
-    DMA imediata básica; `screen_text()` decodifica o BG0 do TextStream
-    (libgba-sprite-engine: tile = ASCII - 32) em 30×20.
+    DMA imediata básica (transferências com destinos/fontes inválidos ou
+    valores de init como `0xB600` são abortadas sem travar; o bit enable de
+    `DMAxCNT_H` é limpo no término e sincronizado na página mapeada, então
+    jogos que esperam `DMAxCNT_H & 0x8000 == 0` progridem); `screen_text()`
+    decodifica o BG0 do TextStream (libgba-sprite-engine: tile = ASCII - 32)
+    em 30×20.
 - `shim_install.py` — replica o que o ARM11 faz com `wirelessShim=true`:
   padding do ROM (0xFF, mínimo 1 MiB, espelhado 4× se 1 MiB), scanner C
   (`scan_sio.c`, com **propagação de constantes por conjuntos de valores**:
@@ -91,6 +101,18 @@ pilha do shim (commit que moveu o frame para EWRAM) falha
 host congela em `Connection accepted!`, cliente em `Connected! 1. Waiting for
 server...` e o Unicorn acusa `UC_ERR_INSN_INVALID` em `pc=0x0400010C`
 (retorno de IRQ corrompido pelo frame do trap sobre `0x03007F98..9F`).
+
+Regressão do bug de LR em jogos comerciais (Pokémon FireRed/Emerald):
+o shim que tratava `frame[13]` como LR do chamador e retorno ao mesmo tempo
+escrevia `regs[14]` fora do frame em `ldr lr, [r4]` (base SIO); em Unicorn
+o FireRed com shim morre em `pc=0x80000000`/`UC_ERR_FETCH_UNMAPPED` (ou
+`UC_ERR_WRITE_UNMAPPED` no shim, ao usar o valor carregado como `sp_svc`).
+Com o frame novo (`[13]=LR user via STM^/LDM^`, `[14]=retorno do SWI`) o
+FireRed com shim passa da inicialização RFU e chega ao mesmo ponto do ROM
+sem shim. `tools/emu/gba.py` também foi endurecido para rodar ROMs
+comerciais (timers, DMA, espelhos de ROM); o teste automatizado dos jogos
+comerciais ainda depende de mais fidelidade do emulador (ex.: pilha de IRQ
+de handlers em modo IRQ), mas a inicialização RFU do FireRed já é coberta.
 
 ## Rede wireless (RFU sobre o canal KEYCNT) e dois consoles virtuais
 

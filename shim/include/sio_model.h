@@ -11,7 +11,9 @@
 
 // Emulates one trapped original instruction.
 //   imm:   SWI 8-bit trap number (0x80..0xFF); index = imm & 0x7F.
-//   frame: saved caller registers r0..r12 (frame[13] = caller LR, ignored).
+//   frame: saved caller registers: frame[0..12] = r0..r12, frame[13] = caller
+//          LR (user-bank r14, usable as data operand), frame[14] = SWI return
+//          address (LR_svc at trap entry, for site lookup / PC-relative).
 //   spsr:  caller CPSR saved by the SWI exception (bit 5 = Thumb).
 void shim_sio_site(uint32_t imm, uint32_t *frame, uint32_t spsr);
 

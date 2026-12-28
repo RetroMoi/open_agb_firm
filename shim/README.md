@@ -7,10 +7,16 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
 - **Entrada SWI** (`source/shim_entry.s`, ARM em `0x09F00020`):
   - `imm < 0x80`: chamada de BIOS → salta para `0x140` sem tocar regs/LR/SPSR
     (só um par temporário `{r0,r1}` de 8 B na pilha SVC, logo restaurado).
-  - `imm >= 0x80`: site de trap; monta o frame `r0-r12, lr` na pilha dedicada
-    do shim (EWRAM) e chama `shimTrapC(frame, spsr)` (que extrai a
-    classe/original da tabela); restaura os resultados do frame e retorna com
-    `movs pc, lr`.
+  - `imm >= 0x80`: site de trap; monta o frame na pilha dedicada do shim
+    (EWRAM) e chama `shimTrapC(frame, spsr)` (que extrai a classe/original da
+    tabela). Layout do frame: `[0..12]=r0..r12`, `[13]=LR do chamador (banco
+    user/system, via STM^/LDM^)`, `[14]=endereço de retorno do SWI (LR_svc)`.
+    Lê `LR` do chamador com `stmdb sp!, {lr}^`, restaura `r0..r12` + `LR`
+    (user) com `ldmia sp, {r0-r12, lr}^` e retorna por `LR_svc` (`movs pc,
+    lr`). Isso permite instruções ARM trapadas que usam `r14`/LR como operando
+    de dados (ex.: `ldr lr, [r4]` com `r4=base SIO`, presente em Pokémon
+    FireRed/Emerald) sem escrever fora do frame nem confundir LR do chamador
+    com o endereço de retorno.
   - A entrada de IRQ (`.Lirq`) salva `r2-r12, lr` na pilha do shim e chama
     `shimIrqC()`; retorno 0 encaminha para o dispatcher da BIOS (`0x128`), 1
     engole o tick. O handler C também entrega IF7 one-shot e mantém o
@@ -23,7 +29,10 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
     `rfu_transfer()` e completa imediatamente: limpa start, seta SI bit 2).
   - Emulação das instruções originais trapadas (Thumb e ARM: LDR/STR word,
     LDRH/STRH, LDRB/STRB, LDRSB/LDRSH, offsets imediato/registrador, writeback
-    pré/pós, SWP/SWPB).
+    pré/pós, SWP/SWPB). Acessos a registrador usam `regGet`/`regSet`: `r14`
+    (LR) mapeia para `frame[13]` (nunca para `frame[14]`/retorno ou além do
+    frame); `r13`/`r15` como operando de dados são ignorados (não ocorrem em
+    acessos SIO reais).
   - Tempo via leitura de `VCOUNT` (0x04000006) a cada trap: acumula linhas
     (~1232 ciclos) → `rfu_update(cycles)`; detecção de wrap = 1 frame →
     `rfu_frame_update()`.
@@ -54,9 +63,11 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   `RegisterRamReset` limpar a EWRAM). Os 2 KiB seguintes
   (`0x0203F800..0x0203FFFF`, topo `0x02040000`) são a **pilha dedicada do
   shim**: `shim_entry.s` guarda apenas o par `{r0,r1}` (8 B) na pilha de
-  exceção corrente e passa `sp` para a pilha do shim antes de salvar o resto
-  em `.Ltrap`/`.Lirq`, restaurando `sp_svc`/`sp_irq` exatamente ao valor de
-  entrada antes de retornar/encaminhar. Isso é essencial porque o dispatcher
+  exceção corrente (o `.Ltrap` usa mais 4 B para ler o LR do chamador via
+  `stmdb sp!, {lr}^`; total 12 B) e passa `sp` para a pilha do shim antes de
+  salvar o resto em `.Ltrap`/`.Lirq`, restaurando `sp_svc`/`sp_irq`
+  exatamente ao valor de entrada antes de retornar/encaminhar. Isso é
+  essencial porque o dispatcher
   SWI real da BIOS (`0x140`) fica em modo SYSTEM com **16 B ocupados em
   `sp_svc`** (`0x03007FD0..0x03007FDF`) durante `IntrWait`/`VBlankIntrWait`
   (e `Halt`), e o vetor IRQ da BIOS (`0x128`) empilha 24 B em `sp_irq`
