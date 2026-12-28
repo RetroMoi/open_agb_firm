@@ -624,6 +624,32 @@ Result oafInitAndRun(void)
 	return res;
 }
 
+static void writeIrDebugLog(void)
+{
+	OafLinkDiag d;
+	OAF_linkGetDiag(&d);
+	char buf[768];
+	ee_snprintf(buf, sizeof(buf),
+		"core1=%u link.frames=%u crc=%u to=%u ab=%u gl=%u st=%u act=%u cmd=%02X pos=%u out=%04X\n"
+		"rfu.id=%u sent=%u sendErr=%u recv=%u drop=%u q=%u\n"
+		"ir.ready=%u txAct=%u txFrames=%u txDrop=%u txBytes=%u txQOvf=%u txQ=%u txLen=%u txPos=%u\n"
+		"ir.rxBytes=%u rxDel=%u badF=%u badCrc=%u i2cErr=%u irq=%u\n",
+		(unsigned)d.core1Loops,
+		(unsigned)d.linkFrames, (unsigned)d.linkCrcErrors, (unsigned)d.linkTimeouts,
+		(unsigned)d.linkAborts, (unsigned)d.linkGlitches,
+		(unsigned)d.linkState, (unsigned)d.linkActive, (unsigned)d.linkLastCmd & 0xFFu,
+		(unsigned)d.linkPos, (unsigned)d.linkOut & 0xFFFFu,
+		(unsigned)d.rfuId, (unsigned)d.rfuSent, (unsigned)d.rfuSendErrors,
+		(unsigned)d.rfuReceived, (unsigned)d.rfuDropped, (unsigned)d.rfuQueued,
+		(unsigned)d.irReady, (unsigned)d.irTxActive, (unsigned)d.irTxFramesSent,
+		(unsigned)d.irTxFramesDropped, (unsigned)d.irTxBytes,
+		(unsigned)d.irTxQueueOverflow, (unsigned)d.irTxQueueCount,
+		(unsigned)d.irTxLen, (unsigned)d.irTxPos,
+		(unsigned)d.irRxBytes, (unsigned)d.irRxDelivered, (unsigned)d.irRxBadFrame,
+		(unsigned)d.irRxBadCrc, (unsigned)d.irI2cErrors, (unsigned)d.irIrqCount);
+	fsQuickWrite("ir_debug.txt", buf, strlen(buf));
+}
+
 void oafUpdate(void)
 {
 	const u32 *const maps = g_oafConfig.buttonMaps;
@@ -641,6 +667,12 @@ void oafUpdate(void)
 	updateBacklight();
 	waitForEvent(g_frameReadyEvent);
 	clearEvent(g_frameReadyEvent);
+
+	if(g_oafConfig.irDebugLog)
+	{
+		static u32 diagFrames = 0;
+		if((diagFrames++ & 15u) == 0u) writeIrDebugLog();
+	}
 }
 
 void oafFinish(void)

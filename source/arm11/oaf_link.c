@@ -52,6 +52,7 @@ static u16 g_inputSelect = 0;
 static volatile u16 g_pressed = 0;
 static volatile bool g_stop = false;
 static volatile bool g_running = false;
+static volatile u32 g_core1Loops = 0;
 
 // Transport TX hook: called from core 1 when the GBA sends an RFU packet.
 // Enqueues into the IR transport TX queue (non-blocking); the RFU protocol
@@ -99,6 +100,7 @@ static void linkCore1Main(void)
 
 	while(!g_stop)
 	{
+		g_core1Loops++;
 		if(linkChannelStep(ch, readKeycnt(lgy11), __getCcnt()))
 		{
 			if(ch->active)
@@ -147,6 +149,43 @@ void OAF_linkInit(const u16 inputSelect)
 void OAF_linkRfuPush(const u16 src, const void *const data, const unsigned len)
 {
 	linkRfuPush(&g_rfu, src, data, len);
+}
+
+void OAF_linkGetDiag(OafLinkDiag *const out)
+{
+	if(out == NULL) return;
+	out->core1Loops      = g_core1Loops;
+	out->linkFrames      = g_channel.stats.frames;
+	out->linkCrcErrors   = g_channel.stats.crcErrors;
+	out->linkTimeouts    = g_channel.stats.timeouts;
+	out->linkAborts      = g_channel.stats.aborts;
+	out->linkGlitches    = g_channel.stats.glitches;
+	out->linkState       = g_channel.state;
+	out->linkActive      = g_channel.active ? 1u : 0u;
+	out->linkLastCmd     = g_channel.lastCmd;
+	out->linkPos         = g_channel.pos;
+	out->linkOut         = g_channel.out;
+	out->rfuId           = g_rfu.id;
+	out->rfuSent         = g_rfu.stats.sent;
+	out->rfuSendErrors   = g_rfu.stats.sendErrors;
+	out->rfuReceived     = g_rfu.stats.received;
+	out->rfuDropped      = g_rfu.stats.dropped;
+	out->rfuQueued       = linkRfuQueued(&g_rfu);
+	out->irReady         = g_ir.ready ? 1u : 0u;
+	out->irTxActive      = g_ir.txActive ? 1u : 0u;
+	out->irTxFramesSent  = g_ir.txFramesSent;
+	out->irTxFramesDropped = g_ir.txFramesDropped;
+	out->irTxBytes       = g_ir.txBytes;
+	out->irTxQueueOverflow = g_ir.txQueueOverflow;
+	out->irTxQueueCount  = g_ir.txCount;
+	out->irTxLen         = g_ir.txLen;
+	out->irTxPos         = g_ir.txPos;
+	out->irRxBytes       = g_ir.rxBytes;
+	out->irRxDelivered   = g_ir.rxDelivered;
+	out->irRxBadFrame    = g_ir.rxBadFrame;
+	out->irRxBadCrc      = g_ir.rxBadCrc;
+	out->irI2cErrors     = g_ir.i2cErrors;
+	out->irIrqCount      = g_ir.irqCount;
 }
 
 void OAF_linkSetInputState(const u16 pressed)

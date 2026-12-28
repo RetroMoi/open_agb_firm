@@ -65,6 +65,7 @@ typedef struct
 	u16 defaultSave; // TODO: Should be u8. Investigate if u8 has any downsides.
 	bool linkChannel; // Experimental GBA <-> ARM11 channel.
 	bool wirelessShim; // Experimental generic Wireless Adapter shim (C scanner + RFU model).
+	bool irDebugLog; // Write periodic RFU/IR diagnostics to ir_debug.txt.
 } OafConfig;
 
 extern OafConfig g_oafConfig; // Global config in config.c.

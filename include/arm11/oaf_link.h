@@ -53,6 +53,23 @@ u16 OAF_linkRfuId(void);
 bool OAF_linkRfuTransmit(void *ctx, u16 from, u16 to, const void *data, unsigned len);
 void OAF_linkRfuPush(u16 src, const void *data, unsigned len);
 
+// Diagnostic snapshot (core 0 reads; core 1 updates). Only for debugging
+// real-hardware issues; fields are plain counters and may be momentarily
+// inconsistent while core 1 is running.
+typedef struct
+{
+	u32 core1Loops;
+	u32 linkFrames, linkCrcErrors, linkTimeouts, linkAborts, linkGlitches;
+	u32 linkState, linkActive, linkLastCmd, linkPos, linkOut;
+	u32 rfuId, rfuSent, rfuSendErrors, rfuReceived, rfuDropped, rfuQueued;
+	u32 irReady, irTxActive, irTxFramesSent, irTxFramesDropped, irTxBytes;
+	u32 irTxQueueOverflow, irTxQueueCount, irTxLen, irTxPos;
+	u32 irRxBytes, irRxDelivered, irRxBadFrame, irRxBadCrc;
+	u32 irI2cErrors, irIrqCount;
+} OafLinkDiag;
+
+void OAF_linkGetDiag(OafLinkDiag *out);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
