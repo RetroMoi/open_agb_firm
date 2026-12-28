@@ -691,6 +691,13 @@ lógica de rede.
         LinkUniversal_full 1140, LinkCable_basic 53). Firmware recompilado:
         **141.312 bytes (00:15, 28/12)**. **Aguardando novo teste do demo com
         o firmware novo.**
+      - **LinkRawWireless_demo com scanner C (28/12) — PASSOU**: firmware
+        00:15 + `LinkRawWireless_demo.gba` (147.808 bytes) com
+        `wirelessShim=true`; ao apertar START o demo mostrou
+        `state = AUTHENTICATED P0` e `> resetting adapter... < success :)`
+        (login 10 pacotes + HELLO + troca 2 Mbps). **Caminho genérico
+        validado em ROM de terceiros** (290 sites Thumb, tabela v2, hook
+        PXI). Registrado em `tools/probe/rfu_probe/RESULTS.md`.
       - **Depois**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no

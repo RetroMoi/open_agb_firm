@@ -58,6 +58,42 @@ rfu_probe v2 - flags=0x07FF/0x07FF - checksum: OK
   o bit I (bit 22) das transferências ARM halfword/signed (`I=1` = imediato,
   `I=0` = registrador).
 
+## LinkRawWireless_demo.gba — caminho genérico (scanner C + tabela v2)
+
+Executado em 2026-12-28 no 3DS via `open_agb_firm` (firmware de 00:15,
+141.312 bytes, com `setupRfuShimScanned()` e scanner corrigido para preservar
+r4-r11 através de BL/BLX), `LinkRawWireless_demo.gba` (147.808 bytes,
+afska/gba-link-connection v8.0.5) com `wirelessShim=true` no `[advanced]`
+(`linkChannel=false`).
+
+Tela do demo após pressionar START (`reset wireless adapter`):
+
+```
+state = AUTHENTICATED P0
+
+LinkRawWireless_demo
+  (v8.0.5)
+
+...
+> resetting adapter...
+< success :)
+```
+
+Conclusões:
+
+- O caminho genérico funciona em uma ROM real de terceiros (282 → 290 sites
+  Thumb detectados pelo scanner C, tabela v2 por endereço na cave, sites
+  patcheados para SWI `0xDF80`, hook via PXI): `pingAdapter` (GPIO/RCNT),
+  login de 10 pacotes, comando HELLO, troca para 2 Mbps e estado
+  `AUTHENTICATED`.
+- O bug anterior (`received 0xFFFFFFFF` no login) era o scanner limpando
+  registradores callee-saved (r4-r7) em chamadas BL, perdendo os acessos de
+  RCNT em `pingAdapter`/`activate` no demo (corrigido com
+  `regsResetCaller()`).
+- Limitações atuais do shim v1 (polling only): ainda sem IRQ7/IF7 real/tick
+  (modo async do demo não funciona), sem transporte de rede (peers) e sem
+  suporte a ROMs > 16 MiB no caminho genérico (cave em `0x09F00000`).
+
 ## Limitações da v1 (próximos passos)
 
 - Sem IRQ7/IF7 real (SIO dummy) nem tick periódico: modo IRQ/assíncrono
