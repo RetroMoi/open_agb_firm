@@ -346,9 +346,10 @@ static s32 rfu_process_command(void)
 
 	// Drain packets that arrived from peers before evaluating the command, so
 	// status/scan/data commands observe fresh peer state (broadcasts,
-	// connection requests, queued data). rfu_net_poll() is internally
-	// throttled and time-bounded.
-	rfu_net_poll();
+	// connection requests, queued data). This ignores the periodic throttle
+	// and drains the full LinkRfu queue (bounded by 16 entries), because a
+	// search wait may perform no SIO accesses at all.
+	rfu_net_poll_cmd();
 
 	switch (rfu_cmd)
 	{

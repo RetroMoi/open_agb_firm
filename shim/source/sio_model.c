@@ -76,6 +76,9 @@ __attribute__((weak)) void rfu_net_send(u16 client_id, const void *buf, unsigned
 __attribute__((weak)) void rfu_net_poll(void)
 {
 }
+__attribute__((weak)) void rfu_net_poll_cmd(void)
+{
+}
 
 static inline u32 ror32(u32 v, u32 n)
 {
@@ -226,15 +229,16 @@ u8   shim_host_get_forward_on_tick(void) { return SIO->forwardOnTick; }
 u32 shim_sio_irq_handler(void)
 {
 	if(SIO->magic != SHIM_STATE_MAGIC) return 0u;
-	// Keep the RFU model clock and network alive on ordinary game IRQs
-	// (e.g. VBlank while the game idles waiting for a peer/connection): the
-	// adapter receives packets asynchronously on real hardware, without the
-	// game touching SIO. rfu_net_poll() is internally throttled/backed off.
-	if(SIO->irqMode != 2u)
-	{
-		shim_sio_update_time();
-		rfu_net_poll();
-	}
+	// Keep the RFU model clock/timers alive on ordinary game IRQs, but do NOT
+	// poll the network here: rfu_net_poll() performs blocking KEYCNT link7
+	// transfers. Polling on VBlank delayed the main loop past scanline 160
+	// every frame, so LinkWireless::waitVBlanks() (which samples VCOUNT == 160
+	// exactly) missed it for tens of seconds ("Searching." took ~50 s to show
+	// and never animated); polling on Timer IRQs caused the same starvation.
+	// Network progress now happens only in trap/command/tick contexts, and
+	// rfu_process_command() force-drains the queued packets at command
+	// boundaries.
+	if(SIO->irqMode != 2u) shim_sio_update_time();
 	if((REG_IF_R & 0x0080u) == 0u) return 0u; // not a serial IRQ
 	if(SIO->irqMode == 2u)
 	{

@@ -318,6 +318,41 @@ Consequências práticas (seguir sempre):
       ser reavaliado com o IR finalmente inicializado.
     - Firmware corrigido: **157.696 bytes (28/12 09:39:16)**, SHA-256
       `31B91595B10B419DE552BB7322A951DC3E9D0F8F78A38BF20A77EF6F94915C9B`.
+  - **TESTE REAL 2 (28/12 ~09:55) — IR OK (`ir.ready=1`, `i2cErr=0`), mas
+    busca do cliente demorava ~50 s para mostrar `Searching.` e congelava**:
+    - Logs: N3DS XL host `sent=18 txFrames=18 txBytes=828 recv=0`; 3DS XL
+      cliente `irq=0 rxBytes=0 recv=0` nessa rodada (num teste anterior o
+      3DS XL chegou a receber 47 broadcasts válidos do N3DS: `rxDelivered=47`,
+      `badCrc=0`), `link` KEYCNT saudável. Sintoma: ao pressionar R nada
+      acontecia por ~50 s; então aparecia `Searching.` e não animava.
+    - Causa: `shim_sio_irq_handler()` chamava `rfu_net_poll()` em **toda IRQ
+      comum** (VBlank, Timer3...). `rfu_net_poll()` faz `link7Transfer()`
+      bloqueante pelo canal KEYCNT. O `LinkWireless::waitVBlanks()` do demo
+      faz polling de `VCOUNT == 160` exato; com a IRQ de VBlank executando um
+      link7Transfer, o loop principal só lia VCOUNT depois da linha 160 e
+      perdia o VBlank quase todo frame (por isso ~50 s até um timing aleatório
+      acertar uma vez; depois os pontinhos quase não mudavam). O poll em
+      IRQs de Timer também roubava CPU.
+    - Correção (`shim/source/sio_model.c`, `rfu_model.c/.h`, `rfu_net.c`,
+      `test_host.c`): o handler de IRQ comum só chama
+      `shim_sio_update_time()` (barato, mantém relógio/timeouts/frames); não
+      faz mais poll de rede em IRQ. Novo `rfu_net_poll_cmd()` ignora o
+      throttle de 2 ms e drena até 16 pacotes da fila `LinkRfu`; é chamado no
+      início de `rfu_process_command()`, então o comando `0x1D` após a espera
+      de 1 s (sem acessos SIO) processa todos os broadcasts recebidos.
+      `sioPostAccess()` (traps) e o caminho WAITEVENT/tick continuam
+      chamando `rfu_net_poll()` periodicamente. `shim.bin` **13.676 bytes**;
+      testes host e suíte completa do emulador passam (`6/6`, `5/5`, `1/1`,
+      IR `1/1`).
+    - Firmware: **161.792 bytes (28/12 10:06:16)**, SHA-256
+      `AADF765A8AC25EF8C622B03BC5EBF5581B3BCA43AA38CCA061D8699BB3987F9E`
+      (`.bss` 6.724 bytes; heap ~357 KiB; ASSERT de heap ok).
+    - Pendente no teste físico: (a) confirmar que R agora mostra
+      `Searching.` animando e lista o servidor; (b) no teste mais recente o
+      3DS XL cliente teve `irq=0`/`rxBytes=0` enquanto o N3DS XL host
+      transmitia — verificar alinhamento/aproximação das janelas IR (costas
+      voltadas uma para a outra, ~5 cm) e testar com o terceiro 3DS (Old
+      pequeno) para isolar alcance/direção.
   - **Validação física pendente (requer usuário)**: copiar
     `open_agb_firm.firm` para o SD (backup do anterior), config
     `[advanced] wirelessShim=true` (implica `linkChannel=true`) e

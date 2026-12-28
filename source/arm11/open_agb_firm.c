@@ -624,17 +624,18 @@ Result oafInitAndRun(void)
 	return res;
 }
 
-static void writeIrDebugLog(void)
+static void writeIrDebugLog(const u32 frame)
 {
 	OafLinkDiag d;
 	OAF_linkGetDiag(&d);
 	char buf[768];
-	ee_snprintf(buf, sizeof(buf),
-		"core1=%u link.frames=%u crc=%u to=%u ab=%u gl=%u st=%u act=%u cmd=%02X pos=%u out=%04X\n"
+	memset(buf, ' ', sizeof(buf)); // avoid stale tail (fsQuickWrite doesn't truncate)
+	const u32 n = ee_snprintf(buf, sizeof(buf),
+		"frame=%u core1=%u link.frames=%u crc=%u to=%u ab=%u gl=%u st=%u act=%u cmd=%02X pos=%u out=%04X\n"
 		"rfu.id=%u sent=%u sendErr=%u recv=%u drop=%u q=%u\n"
 		"ir.ready=%u txAct=%u txFrames=%u txDrop=%u txBytes=%u txQOvf=%u txQ=%u txLen=%u txPos=%u\n"
 		"ir.rxBytes=%u rxDel=%u badF=%u badCrc=%u i2cErr=%u irq=%u\n",
-		(unsigned)d.core1Loops,
+		(unsigned)frame, (unsigned)d.core1Loops,
 		(unsigned)d.linkFrames, (unsigned)d.linkCrcErrors, (unsigned)d.linkTimeouts,
 		(unsigned)d.linkAborts, (unsigned)d.linkGlitches,
 		(unsigned)d.linkState, (unsigned)d.linkActive, (unsigned)d.linkLastCmd & 0xFFu,
@@ -647,7 +648,8 @@ static void writeIrDebugLog(void)
 		(unsigned)d.irTxLen, (unsigned)d.irTxPos,
 		(unsigned)d.irRxBytes, (unsigned)d.irRxDelivered, (unsigned)d.irRxBadFrame,
 		(unsigned)d.irRxBadCrc, (unsigned)d.irI2cErrors, (unsigned)d.irIrqCount);
-	fsQuickWrite("ir_debug.txt", buf, strlen(buf));
+	if(n < sizeof(buf)) buf[n] = '\n'; // replace NUL; rest stays spaces
+	fsQuickWrite("ir_debug.txt", buf, sizeof(buf));
 }
 
 void oafUpdate(void)
@@ -670,8 +672,8 @@ void oafUpdate(void)
 
 	if(g_oafConfig.irDebugLog)
 	{
-		static u32 diagFrames = 0;
-		if((diagFrames++ & 15u) == 0u) writeIrDebugLog();
+		static u32 gbaFrames = 0;
+		if((gbaFrames++ & 15u) == 0u) writeIrDebugLog(gbaFrames);
 	}
 }
 

@@ -40,6 +40,7 @@ void rfu_net_send(u16 client_id, const void *buf, unsigned len)
 }
 
 void rfu_net_poll(void) {}
+void rfu_net_poll_cmd(void) {}
 
 static void tickLines(unsigned lines)
 {

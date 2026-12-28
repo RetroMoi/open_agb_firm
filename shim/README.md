@@ -36,8 +36,15 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   Rede via `source/rfu_net.c` (`rfu_net_send/poll` sobre `source/gba/link7.c`
   e os comandos `LINK_CMD_RFU_SEND/POLL` do canal KEYCNT; estado em
   `SHIM_NET_STATE_OFFSET=0x1500`, handshake `INFO`, throttle de poll ~2 ms e
-  backoff de 0,5 s sem canal). `rfu_process_command()` chama `rfu_net_poll()`
-  no início e o handler de IRQ comum também mantém a rede viva.
+  backoff de 0,5 s sem canal). `rfu_process_command()` chama
+  `rfu_net_poll_cmd()` no início (ignora o throttle e drena até 16 pacotes da
+  fila, para comandos como `0x1D` enxergarem broadcasts recebidos durante
+  esperas sem acesso a SIO). O handler de IRQ comum só atualiza o relógio do
+  modelo (`shim_sio_update_time()`); **não faz poll de rede em IRQ** porque o
+  `link7Transfer` bloqueante atrasava o loop principal do GBA e fazia
+  `waitVBlanks()` (que amostra `VCOUNT == 160` exato) perder o VBlank por
+  dezenas de segundos. O poll periódico continua em `sioPostAccess()` (trap) e
+  no caminho de tick/WAITEVENT.
 - **Estado mutável**: tudo em EWRAM, base `0x0203E000` (6 KiB de estado:
   `SioState` em `+0x000`, `RfuState` em `+0x100`), inicializado
   preguiçosamente pelo magic `"SHIM"` (re-inicializa se algum

@@ -33,8 +33,11 @@
 // Backoff after the channel does not answer (e.g. linkChannel=false or no
 // transport): half a second. Keeps the HELLO probe overhead negligible.
 #define RFU_NET_RETRY_INTERVAL  8388608u
-// Bound the packets drained per poll call to keep the IRQ/trap latency small.
+// Bound the packets drained per poll call to keep the trap latency small.
 #define RFU_NET_MAX_PER_POLL    4u
+// Command-boundary polls drain the whole (16-entry) LinkRfu queue so a search
+// period without SIO accesses still sees every queued broadcast.
+#define RFU_NET_MAX_PER_CMD     16u
 
 typedef struct
 {
@@ -116,16 +119,11 @@ void rfu_net_send(u16 client_id, const void *buf, unsigned len)
 	}
 }
 
-void rfu_net_poll(void)
+static void pollNetwork(RfuNetState *const net, const u32 now, const unsigned maxPackets)
 {
-	RfuNetState *const net = NET;
-	const u32 now = shim_get_ticks();
-	if((s32)(now - net->next_poll) < 0) return;
-	net->next_poll = now + RFU_NET_POLL_INTERVAL;
-
 	if(!netReady(net, now)) return;
 
-	for(unsigned i = 0; i < RFU_NET_MAX_PER_POLL; i++)
+	for(unsigned i = 0; i < maxPackets; i++)
 	{
 		u8 outLen = 0;
 		const Link7Result res = link7Transfer(&net->link, LINK_CMD_RFU_POLL, NULL, 0,
@@ -160,4 +158,21 @@ void rfu_net_poll(void)
 		net->received++;
 		rfu_net_receive(&net->rx[3], plen, (u16)src);
 	}
+}
+
+void rfu_net_poll(void)
+{
+	RfuNetState *const net = NET;
+	const u32 now = shim_get_ticks();
+	if((s32)(now - net->next_poll) < 0) return;
+	net->next_poll = now + RFU_NET_POLL_INTERVAL;
+	pollNetwork(net, now, RFU_NET_MAX_PER_POLL);
+}
+
+void rfu_net_poll_cmd(void)
+{
+	RfuNetState *const net = NET;
+	const u32 now = shim_get_ticks();
+	net->next_poll = now + RFU_NET_POLL_INTERVAL;
+	pollNetwork(net, now, RFU_NET_MAX_PER_CMD);
 }
