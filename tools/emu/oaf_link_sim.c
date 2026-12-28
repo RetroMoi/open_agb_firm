@@ -187,8 +187,9 @@ static bool mockWrite(void *const ctx, const uint8_t reg, const uint8_t *const d
 				c->fcr = 0; c->tlr = 0; c->iodir = 0; c->iostate = 0;
 				c->ioctl = 0; c->efr = 0;
 				c->rxCount = 0; c->txCount = 0; c->txAccUs = 0;
+				return false; // Datasheet note [8]: reset write is NACKed.
 			}
-			else c->ioctl = data[0];
+			c->ioctl = data[0];
 			break;
 		case IR_REG_EFCR:   c->efcr = data[0]; break;
 		default: break;

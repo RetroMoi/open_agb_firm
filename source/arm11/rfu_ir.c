@@ -401,6 +401,16 @@ static void irqThunk(void *const arg)
 	rfuIrIrq((RfuIr*)arg);
 }
 
+static void irSoftReset(RfuIr *const ir)
+{
+	// SC16IS750 datasheet (IOControl bit 3, note [8]): the device performs
+	// the software reset but intentionally returns NACK on the I2C write.
+	// Do not count this expected NACK as an error and do not abort init.
+	static const uint8_t sreset = 0x08u;
+	(void)ir->hw->write(ir->hwCtx, IR_REG_IOCTL, &sreset, 1u);
+	ir->hw->delayUs(ir->hwCtx, 10000u);
+}
+
 bool rfuIrInit(RfuIr *const ir, const RfuIrHwOps *const hw, void *const hwCtx,
                const uint16_t localId, const RfuIrDeliverFn deliver, void *const deliverCtx)
 {
@@ -420,12 +430,11 @@ bool rfuIrInit(RfuIr *const ir, const RfuIrHwOps *const hw, void *const hwCtx,
 	// Start from the datasheet defaults. The post-boot state of the chip can
 	// differ between Old and New 3DS (UART vs IrDA mode, stale FIFO data);
 	// software reset via IOControl[3] makes initialization deterministic.
-	bool ok = irWriteU8(ir, IR_REG_IOCTL, 0x08u);
-	if(ok) hw->delayUs(hwCtx, 10000u);
+	irSoftReset(ir);
 
 	// SC16IS750 setup (NXP datasheet + 3DS IR module sequence): 115200 baud,
 	// 8N1, IrDA SIR 3/16 pulse, FIFOs enabled, RX interrupts enabled, awake.
-	if(ok) ok = irWriteU8(ir, IR_REG_IER, 0u); // sleep mode off
+	bool ok = irWriteU8(ir, IR_REG_IER, 0u); // sleep mode off
 	if(ok) ok = irWriteU8(ir, IR_REG_LCR, IR_LCR_CFG);
 	if(ok) ok = irWriteU8(ir, IR_REG_EFR, IR_EFR_ENH);
 	if(ok) ok = irWriteU8(ir, IR_REG_LCR, IR_LCR_WORD8);

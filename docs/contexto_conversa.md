@@ -289,6 +289,35 @@ Consequências práticas (seguir sempre):
     `68533967A5574944312F902C8485B1C8A5529D99CD7FABC0AE0A5B25A98213D4`
     (tamanho igual porque `.bss` é NOLOAD; o binário antigo não deve ser
     usado).
+  - **TESTE REAL 1 (28/12 ~09:35) — IR não inicializava em nenhum 3DS
+    (`ir.ready=0`, `i2cErr=1`)**:
+    - Com o firmware de 08:41 (OOM corrigido em `35ad0f2`), o app abriu e o
+      host entrou em `Listening...`, mas o cliente travava ao pressionar R
+      (nem mostrava `Searching...`); SELECT durante o serve também parecia
+      travar. `ir_debug.txt` (N3DS e 3DS XL) mostrou `ir.ready=0`,
+      `i2cErrors=1`, `irq=0`, `txFrames=0`, `rxBytes=0`; no host,
+      `rfu.sendErr=156` (todas as transmissões RFU falhando porque o
+      transporte IR não iniciou). O link KEYCNT estava funcional
+      (`link.frames` 14940/38105, sem CRC/timeout/abort).
+    - Causa: o SC16IS750, ao receber o **reset por software** (`IOControl`
+      bit3 / `0x08`), executa o reset mas **retorna NACK de propósito no
+      I2C** (datasheet NXP, Tabela 10 nota [8]: “Device returns NACK on
+      I2C-bus when this bit is written”). O `fwWrite` tratava o NACK como
+      erro; `rfuIrInit()` abortava com `ok=false` e `i2cErrors=1` (os writes
+      de limpeza seguintes funcionavam, por isso só 1 erro).
+    - Correção (`source/arm11/rfu_ir.c: irSoftReset()`): escreve `IOCTL=0x08`
+      via `hw->write` direto, **ignorando o NACK esperado e sem contar erro**,
+      espera 10 ms e segue com a inicialização normal (`IER=0`, LCR/EFR,
+      MCR=0x44, divisor 10, TLR, IOFIX...). `ir_link_test.c` e o mock do
+      emulador agora devolvem NACK no reset (e aplicam o reset), e os testes
+      verificam `ir.ready=1` e `i2cErrors=0`.
+    - Observação: no demo, `SELECT` durante `serve()` chama `Common::log("Canceled!")`,
+      `linkWireless->activate()` e `hang()` (espera `KEY_DOWN`) — o “travamento”
+      após SELECT é comportamento intencional do demo; pressionar **DOWN**
+      destrava. O travamento do cliente em R antes de `Searching...` precisa
+      ser reavaliado com o IR finalmente inicializado.
+    - Firmware corrigido: **157.696 bytes (28/12 09:39:16)**, SHA-256
+      `31B91595B10B419DE552BB7322A951DC3E9D0F8F78A38BF20A77EF6F94915C9B`.
   - **Validação física pendente (requer usuário)**: copiar
     `open_agb_firm.firm` para o SD (backup do anterior), config
     `[advanced] wirelessShim=true` (implica `linkChannel=true`) e

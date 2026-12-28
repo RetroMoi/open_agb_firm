@@ -159,8 +159,9 @@ static bool mockWrite(void *const ctx, const uint8_t reg, const uint8_t *const d
 				c->fcr = 0; c->tlr = 0; c->iodir = 0; c->iostate = 0;
 				c->ioctl = 0; c->efr = 0;
 				c->rxCount = 0; c->txCount = 0; c->txByteClockUs = 0;
+				return false; // Datasheet note [8]: reset write is NACKed.
 			}
-			else c->ioctl = data[0];
+			c->ioctl = data[0];
 			break;
 		case IR_REG_EFCR:   c->efcr = data[0]; break;
 		default: break;
@@ -360,6 +361,8 @@ int main(void)
 		CHECK(c->efcr == 0x00);
 		CHECK(c->ier == 0x05); // RX data + line status; awake
 		CHECK(c->irqFn != NULL);
+		CHECK(g_nodes[i].ir.ready);
+		CHECK(g_nodes[i].ir.i2cErrors == 0); // expected reset NACK is ignored
 	}
 
 	// 2. Unicast small packet 1 -> 2, with escaped bytes (0x7E/0x7D).
