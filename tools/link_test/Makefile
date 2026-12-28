@@ -15,5 +15,11 @@ rfu_link_test: rfu_link_test.c ../../source/arm11/link_channel.c ../../source/ar
 test-rfu: rfu_link_test
 	./rfu_link_test
 
+ir_link_test: ir_link_test.c ../../source/arm11/rfu_ir.c ../../source/arm11/link_rfu.c ../../include/arm11/rfu_ir.h ../../include/link_rfu.h ../../include/link_proto.h
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -DRFU_IR_HOST_TEST -I../../include ir_link_test.c ../../source/arm11/rfu_ir.c ../../source/arm11/link_rfu.c -o $@
+
+test-ir: ir_link_test
+	./ir_link_test
+
 clean:
-	rm -f link_test rfu_link_test
+	rm -f link_test rfu_link_test ir_link_test

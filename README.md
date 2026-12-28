@@ -193,7 +193,10 @@ Options for advanced users. No pun intended.
 `string defaultSave` - Save type default when save type is not in `gba_db.bin` and cannot be autodetected. Same options as for `saveType` above except `auto` is not supported.
 * Default: `sram_256k`
 
-`bool linkChannel` - Experimental, for developers only. Lets GBA code talk to the 3DS side through the key registers (see `include/link_proto.h`). Does not add link cable or wireless support to games. Disables `colorProfile`.
+`bool linkChannel` - Experimental, for developers only. Lets GBA code talk to the 3DS side through the key registers (see `include/link_proto.h`). Disables `colorProfile`.
+* Default: `false`
+
+`bool wirelessShim` - Experimental Wireless Adapter (AGB-015) shim for GBA RFU games: scans the ROM for SIO accesses, traps them into an ARM7 shim running the RFU adapter model, and relays RFU packets over the 3DS infrared hardware. Implies `linkChannel=true`. Two consoles must have their IR sensors facing each other. See `shim/README.md`.
 * Default: `false`
 
 ## Patches

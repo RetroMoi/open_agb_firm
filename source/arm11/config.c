@@ -326,5 +326,9 @@ Result parseOafConfig(const char *const path, OafConfig *cfg, const bool newCfgO
 
 	free(iniBuf);
 
+	// The wireless adapter shim reaches the GBA through the KEYCNT link
+	// channel, so enabling it without linkChannel could never talk to a peer.
+	if(res == RES_OK && cfg->wirelessShim) cfg->linkChannel = true;
+
 	return res;
 }

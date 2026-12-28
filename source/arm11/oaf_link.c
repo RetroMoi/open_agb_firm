@@ -19,9 +19,11 @@
 #include "types.h"
 #include "arm11/oaf_link.h"
 #include "arm11/link_channel.h"
+#include "arm11/rfu_ir.h"
 #include "arm11/drivers/lgy11.h"
 #include "arm11/drivers/performance_monitor.h"
 #include "arm11/drivers/timer.h"
+#include "drivers/prng.h"
 #include "system.h"
 
 
@@ -29,28 +31,43 @@
 #define FRAME_TIMEOUT   (CPU_FREQ / 1000 * 50) // 50 ms in CPU cycles.
 #define IDLE_SLEEP_US   (20u)
 
-// Local RFU node id. Unique per console is only required once a real network
-// transport (multiple consoles) is active; keep it simple/valid for now.
-__attribute__((weak)) u16 OAF_linkRfuId(void)
+// Local RFU node id: random 16-bit value from the ARM9 hardware PRNG, never
+// 0 (invalid) or 0xFFFF (broadcast). Called once on core 0 before booting
+// core 1, so the id is ready for LinkRfu and the IR transport.
+u16 OAF_linkRfuId(void)
 {
+	for(unsigned i = 0; i < 8u; i++)
+	{
+		const u16 id = (u16)PRNG_GetRand0();
+		if(id != 0u && id != LINK_RFU_ID_BROADCAST) return id;
+	}
 	return 1;
 }
 
 
 static LinkChannel g_channel; // Only accessed by core 1.
 static LinkRfu g_rfu;         // RFU packet relay (channel commands 0x10/0x11).
+static RfuIr g_ir;            // IR transport (core 1).
 static u16 g_inputSelect = 0;
 static volatile u16 g_pressed = 0;
 static volatile bool g_stop = false;
 static volatile bool g_running = false;
 
-// Transport TX hook: the physical network medium plugs in here (weak default
-// just drops the packet; the RFU protocol handles losses). Called from core 1.
-__attribute__((weak)) bool OAF_linkRfuTransmit(void *const ctx, const u16 from, const u16 to,
-                                               const void *const data, const unsigned len)
+// Transport TX hook: called from core 1 when the GBA sends an RFU packet.
+// Enqueues into the IR transport TX queue (non-blocking); the RFU protocol
+// handles losses/retransmissions if the queue is full.
+bool OAF_linkRfuTransmit(void *const ctx, const u16 from, const u16 to,
+                         const void *const data, const unsigned len)
 {
-	(void)ctx; (void)from; (void)to; (void)data; (void)len;
-	return false;
+	(void)ctx; (void)from;
+	return rfuIrSend(&g_ir, to, data, len);
+}
+
+static void irDeliver(void *const ctx, const uint16_t src, const uint8_t *const data,
+                      const unsigned len)
+{
+	(void)ctx;
+	linkRfuPush(&g_rfu, src, data, len);
 }
 
 
@@ -78,6 +95,7 @@ static void linkCore1Main(void)
 	// Core 1 has its own cycle counter.
 	__setPmnc(PM_CCNT_RST | PM_CCNT_NODIV | PM_EN);
 	linkChannelInit(ch, FRAME_TIMEOUT, &g_rfu);
+	(void)rfuIrInit(&g_ir, &rfuIrFirmwareHw, NULL, g_rfu.id, irDeliver, NULL);
 
 	while(!g_stop)
 	{
@@ -99,10 +117,14 @@ static void linkCore1Main(void)
 		if(!ch->active)
 		{
 			lgy11->pad_val = ~g_pressed;
+			// Start queued IR frames only between link channel frames so
+			// the blocking I2C chunk write never delays a GBA byte.
+			rfuIrPoll(&g_ir);
 			TIMER_sleepUs(IDLE_SLEEP_US); // Don't hammer the bus if there is nothing to do.
 		}
 	}
 
+	rfuIrShutdown(&g_ir);
 	// Give the keys back.
 	lgy11->pad_val = ~g_pressed;
 	lgy11->pad_sel = g_inputSelect;

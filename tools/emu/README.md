@@ -3,8 +3,9 @@
 Emulador GBA mínimo em Python (Unicorn 2 + Capstone 5) para rodar ROMs reais
 com o shim RFU do open_agb_firm instalado exatamente como o firmware faz
 (`wirelessShim=true`), sem hardware, automatizando teclado e leitura da tela.
-Serve para validar o shim (tick/IRQ/async/pilha), o modelo RFU e, adiante, a
-comunicação wireless entre dois "consoles" virtuais.
+Serve para validar o shim (tick/IRQ/async/pilha), o modelo RFU, a comunicação
+wireless entre dois "consoles" virtuais e o transporte IR real do firmware
+(`rfu_ir.c`) sobre um SC16IS750 simulado.
 
 ## Dependências (WSL Ubuntu)
 
@@ -68,7 +69,7 @@ comunicação wireless entre dois "consoles" virtuais.
 ## Uso
 
 ```bash
-bash tools/emu/run_tests.sh            # todos os cenários (~45 s no WSL)
+bash tools/emu/run_tests.sh            # todos os cenários (~60 s no WSL)
 bash tools/emu/run_tests.sh -k async   # filtra por nome
 ```
 
@@ -82,9 +83,15 @@ no `while (getAsyncState()==WORKING)` antes de completar o 0x25 async.
 
 - `virtual_link.py` + `oaf_link_sim.c` (→ `liboaf_link.so`, `build_sim.sh`):
   cada "console" virtual tem um `VirtualLinkNode` que roda o **código C real
-  do ARM11** (`source/arm11/link_channel.c` + `source/arm11/link_rfu.c`) via
-  ctypes; o `VirtualMedium` roteia pacotes RFU1 (unicast por id de nó,
-  broadcast `0xFFFF`) entre os nós.
+  do ARM11** (`source/arm11/link_channel.c` + `source/arm11/link_rfu.c` +
+  `source/arm11/rfu_ir.c`) via ctypes. `transport='direct'` usa o
+  `VirtualMedium` (roteia pacotes RFU1 por id/broadcast); `transport='ir'`
+  usa o `VirtualIrMedium`: um SC16IS750 simulado por nó (reset por software,
+  registradores, FIFOs de 64 bytes, IRQ GPIO3_1, serialização IrDA de 87
+  µs/byte a 115200 bps, receptor desabilitado durante TX) e um meio IR
+  half-duplex compartilhado (até 4 nós). O tempo do meio IR avança pelo
+  contador de ciclos GBA em `simStep()`; `ir_stats()`/`now_us()` expõem
+  contadores (frames TX, RX entregues, CRC/quadro ruim, erros I2C, overflow).
 - `gba.py`: quando `link=` é passado, escritas em `KEYCNT` (0x132) alimentam
   `linkChannelStep` (com o valor atual de `KEYCNT` como `in`) e leituras de
   `KEYINPUT` (0x130) retornam a override `pad_val` enquanto o frame do canal
@@ -117,18 +124,34 @@ no `while (getAsyncState()==WORKING)` antes de completar o 0x25 async.
   campos `_lastAck*`/`_lastPkgId*` assentam, sem erros/timeouts nem drops.
   Os consoles avançam em **lockstep de 1 frame** (`run_both`), como dois GBAs
   reais rodando em paralelo.
+- `test_ir_wireless.py` — **`LinkWireless_demo.gba` completo sobre o
+  transporte IR real** (`source/arm11/rfu_ir.c`) + SC16IS750 simulado + meio
+  IR de 115200 bps (~18 s): mesmos passos do teste anterior (menu → serve/search
+  → connect → contadores `p1` 11→12→13 e `p0` 1→2 → ACKs assentados → 20
+  frames extras). Os dois GBAs avançam em fatias de 16.384 ciclos (~0,98 ms)
+  para que o tempo IR global (`g_irTimeUs`) veja os dois consoles concorrendo.
+  Resultado típico: host 61 TX/126 RX, cliente 129 TX/58 RX, 2–3 quadros
+  corrompidos por colisão recuperados pelo RFU, `dropped=0`, `send_err=0`,
+  `tx_queue_overflow=0`, `i2c_errors=0`; `tx_frames`/`rx_delivered` provam que
+  o tráfego passou pelo SLIP/CRC/FIFO/IRQ do `rfu_ir.c`.
 - `tools/link_test/rfu_link_test.c` (`make test-rfu`): teste host puro dos
   comandos RFU no `LinkChannel`/`LinkRfu` (unicast, broadcast, retry cache,
   erros, overflow de fila).
+- `tools/link_test/ir_link_test.c` (`make test-ir`): teste host do
+  `rfu_ir.c` com dois SC16IS750 simulados (115200 bps, IRQ, FIFOs, reset por
+  software): valida registradores de init, reset, escape SLIP (`0x7E`/`0x7D`),
+  payload máximo de 104 bytes no pior caso, broadcast/filtro de destino, CRC
+  corrompido com recuperação e overflow da fila TX.
 
 ## Limitações / próximos passos
 
 - Renderização de vídeo não é desenhada (só leitura do tilemap BG0 do
   TextStream); HBlank IRQ/áudio não implementados (não usados pelo demo).
 - DMA síncrona imediata (VBlank/HBlank deferidos rodam na hora).
-- O transporte físico no 3DS (rádio/Wi-Fi entre dois consoles) ainda não
-  existe: `oaf_link.c` já inicializa o `LinkRfu` e expõe os hooks fracos
-  `OAF_linkRfuTransmit`/`OAF_linkRfuId` e `OAF_linkRfuPush()` para um
-  transporte real; no firmware atual o hook padrão descarta pacotes.
-- Próximo: transporte real (ou bridge dev) para o `LinkRfu`, validação no
-  3DS e testes com `LinkUniversal_full`/outros ROMs.
+- O transporte IR do 3DS está implementado no firmware (`rfu_ir.c`) e
+  validado no host e no emulador com SC16IS750 simulado. Falta a validação
+  física em dois 3DS reais (o simulador não reproduz ruído óptico, echo
+  analógico, latência real do barramento I2C nem colisões de hardware).
+- Próximo: teste real com dois 3DS (`LinkWireless_demo.gba`), depois
+  `LinkUniversal_full`/outros ROMs e, se necessário, ajuste de temporização
+  (IFG/jitter/chunks) ou fallback para outro meio físico.

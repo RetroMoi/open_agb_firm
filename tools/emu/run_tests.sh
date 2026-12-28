@@ -5,6 +5,8 @@
 #     (broadcast/discovery, connect, data exchange, async with peer)
 #   - test_linkwireless.py: LinkWireless_demo over two virtual consoles
 #     (serve/search/connect, messageLoop counters, ACKs, no errors)
+#   - test_ir_wireless.py: same demo over the REAL rfu_ir.c transport with a
+#     simulated SC16IS750 + 115200 bps IrDA medium (LBT/jitter/collisions)
 # Usage: bash tools/emu/run_tests.sh [-k filter] [-v]
 set -e
 cd "$(dirname "$0")"
@@ -12,3 +14,4 @@ cd "$(dirname "$0")"
 python3 test_demo.py "$@"
 python3 test_wireless.py "$@"
 python3 test_linkwireless.py "$@"
+python3 test_ir_wireless.py "$@"

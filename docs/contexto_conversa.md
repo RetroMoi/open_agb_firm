@@ -196,15 +196,86 @@ Consequências práticas (seguir sempre):
     missing; `tools/link_test/rfu_link_test` ok.
   - **Estado dos artefatos**: `shim/shim.bin` 13.556 bytes (07:07),
     `open_agb_firm.firm` **149.504 bytes (07:37)** com o scanner novo e v3.
-  - **Pendente**: transporte físico/real entre consoles no 3DS. O firmware já
-    tem `LinkRfu`, comandos RFU no canal KEYCNT e os hooks fracos
-    `OAF_linkRfuId()` (retorna 1), `OAF_linkRfuTransmit()` (retorna false) e
-    `OAF_linkRfuPush()`; falta plugar um meio real. `libn3ds` não tem stack
-    Wi-Fi (só `WIFI_init`/SDIO_init stub) nem driver de IR; próximos caminhos
-    a avaliar: (1) validação no 3DS só do shim/demo single-console, (2) bridge
-    dev (PC/USB/SD?) ou (3) driver/transporte Wi-Fi/local wireless entre dois
-    3DS (grande). Antes disso, validar `LinkUniversal_full`/outros ROMs no
-    emulador e depois teste real com o usuário quando necessário.
+  - **Pendente na época (07:40)**: transporte físico/real entre consoles no
+    3DS; `OAF_linkRfuId()` retornava 1 e `OAF_linkRfuTransmit()` retornava
+    false. (Resolvido no milestone seguinte com o transporte IR.)
+- **MILESTONE 28/12 ~08:25 — transporte IR real (NXP SC16IS750, 115200 bps
+  IrDA SIR) implementado e validado em simulação; firmware 157.696 bytes
+  (08:22)**:
+  - **Driver/transporte** (`include/arm11/rfu_ir.h`,
+    `source/arm11/rfu_ir.c`): RFU sobre o IR nativo do 3DS. Hardware:
+    SC16IS750 no I2C3 (7-bit 0x4D; write 0x9A/read 0x9B) por polling direto
+    na core1; IRQ ativo-baixo em GPIO3_1 (`IRQ_IR_NXP`, falling, prio 12).
+    GPIO3_4 (TX remoto ROHM) fica como saída em 0 e GPIO3_5 como entrada; o
+    tráfego IrDA normal sai pelo TX/RX do SC16IS750, sem togglar LED/GPIO3_4
+    (confirmado em pwalkerHax/PokeStride e no módulo IR oficial; evita o modo
+    remote-control/LED contínuo).
+  - **Init do chip**: reset por software (`IOCTL=0x08` + 10 ms via
+    `TIMER_sleepUs`) para estado conhecido (New 3DS pode vir em UART ou com
+    FIFO suja); depois `IER=0`, `LCR=0xBF`, `EFR=0x10`, `LCR=0x03`,
+    `MCR=0x44` (IrDA SIR + TCR/TLR), divisor 10 (18,432 MHz/16/10 = 115200),
+    `EFCR=0`, `FCR=0x07`, `TLR=0x2E` (RX 8 chars, TX 56 espaços),
+    `IOCTL=0x01`, `IODIR=0x01`, `IOSTATE=0x00` (transceiver ligado),
+    `FCR=0x07`, `IER=0x05` (RHR+RLS; `IER[4]=0` sem sleep).
+  - **Protocolo no fio**: SLIP (`0x7E`, escape `0x7D`+`0x5E`/`0x5D`) em
+    torno de `version=1, src LE, dst LE, len, payload, crc16-CCITT-FALSE LE`;
+    `RFU_IR_MAX_PAYLOAD=104`, `MAX_BODY=112`, `MAX_WIRE=226`; filtra
+    `src==local`, `src==0/0xFFFF`, `dst!=local` exceto broadcast `0xFFFF`;
+    CRC/quadro inválido é contado e descartado.
+  - **TX**: fila de 8 frames; `rfuIrSend` só enfileira (não bloqueia o GBA).
+    `rfuIrPoll` (core1, apenas quando `!ch->active` para não atrasar bytes do
+    canal KEYCNT) aplica jitter 0..500 µs e LBT/IFG 600 µs (`RXLVL>0` ou
+    `now-lastRxUs<IFG` adia). `irStartNextTx` desabilita RX (`EFCR=RXDIS`),
+    reseta FIFOs e envia o 1º chunk (≤32 B) ao THR em seção crítica; a IRQ
+    THR alimenta os próximos chunks (≤32 B) via TXLVL; ao terminar desabilita
+    a IRQ THR, espera `LSR.TEMT` (máx. 64 leituras), faz `EFCR=0`, reabilita
+    RX (`IER=0x05`) e atualiza `lastRxUs` (IFG pós-TX). RX desabilitado
+    durante TX evita self-echo (o SC16IS750 pode devolver bytes TX no RX
+    FIFO; PokeStride mediu isso em hardware real); colisões entre consoles
+    são recuperadas pela retransmissão RFU.
+  - **RX**: `rfuIrIrq` lê IIR e atende THR (0x02), RHR (0x04), RLS (0x06) e
+    timeout (0x0C); lê LSR/RXLVL e até 32 B por burst do FIFO. Workaround do
+    erratum: timeout com FIFO vazio lê 1 byte dummy de RHR para desligar a
+    IRQ. O decoder SLIP alimenta `linkRfuPush` nos frames válidos.
+  - **Integração**: `oaf_link.c`: `OAF_linkRfuId()` usa `PRNG_GetRand0()`
+    (rejeita 0/0xFFFF), `OAF_linkRfuTransmit` → `rfuIrSend`, `irDeliver` →
+    `linkRfuPush`, `rfuIrInit` no core1, `rfuIrPoll` no loop e
+    `rfuIrShutdown` na saída. `config.c`: `wirelessShim=true` implica
+    `linkChannel=true` (a rede precisa do canal KEYCNT). `rfu_model.c`:
+    `rfu_net_send_data` envia `12+plen` bytes em vez de 104 fixos.
+  - **Testes host**: `tools/link_test/ir_link_test.c` (`make test-ir`) com 2
+    SC16IS750 simulados valida reset+registradores, unicast com escapes,
+    payload máx. 104 no pior caso de escape (vários chunks), broadcast/filtro
+    de dst, CRC corrompido + recuperação e overflow da fila TX → **passa**;
+    `make test-rfu` ok; `shim/test/run_host_test.sh` ok.
+  - **Emulador**: `oaf_link_sim.c`/`virtual_link.py` compilam o `rfu_ir.c`
+    real e simulam SC16IS750 (reset por software, registradores, FIFOs 64 B,
+    IRQ, 115200 bps, half-duplex, receptor desligado durante TX) com
+    `VirtualIrMedium` (até 4 nós; tempo global em µs derivado dos ciclos GBA
+    em `simStep`). `test_ir_wireless.py` roda o `LinkWireless_demo` completo
+    sobre esse transporte em fatias de 16.384 ciclos (~0,98 ms): **PASSA
+    (17,91 s)** — host `sent=61 recv=126` / IR `tx_frames=61 tx_bytes=1698
+    rx_bytes=3282 rx_delivered=126 rx_bad_frame=2`; cliente `sent=130
+    recv=58` / IR `tx_frames=129 tx_bytes=3382 rx_bytes=1622 rx_delivered=58
+    rx_bad_frame=1`; `dropped=0`, `send_err=0`, `tx_dropped=0`,
+    `tx_queue_overflow=0`, `i2c_errors=0`; contadores `p0/p1`, ACKs e
+    `_buffer` sincronizados; 2–3 colisões recuperadas pelo RFU.
+  - **Suíte completa** (`tools/emu/run_tests.sh`): `test_demo` 6/6,
+    `test_wireless` 5/5, `test_linkwireless` 1/1, `test_ir_wireless` 1/1
+    (~60 s no WSL).
+  - **Artefatos**: `shim/shim.bin` **13.532 bytes (08:22)**,
+    `shim/shim_blob.h` atualizado; `open_agb_firm.firm` **157.696 bytes
+    (28/12 08:25)** (rebuild final sem warnings de código).
+  - **Validação física pendente (requer usuário)**: copiar
+    `open_agb_firm.firm` para o SD (backup do anterior), config
+    `[advanced] wirelessShim=true` (implica `linkChannel=true`) e
+    `LinkWireless_demo.gba` nos dois 3DS; posicionar os sensores IR frente a
+    frente (~5–30 cm, linha de visão). Host `L` (Serve), cliente `R`
+    (Connect) → `START` → ambos `Player #X (2 total)` → `A` alternado e
+    conferir `p0/p1`. Se falhar: checar polaridade/estado do SC16IS750
+    (`IODIR=1`, `IOSTATE=0`, `IER[4]=0`), init (`MCR=0x44`, divisor 10), IRQ
+    GPIO3_1, taxa/trigger, colisões e distância/iluminação. Ainda não há log
+    em tela do core1; se necessário, criar ROM de diagnóstico com contadores.
 - **Plano técnico anterior (histórico, já concluído)**: (a) corrigir a pilha:
   pilha dedicada do shim em EWRAM (`f429378`); (b) construir ambiente virtual
   de testes `tools/emu/` (Unicorn 2.1.4 + Capstone 5; `101b1df`, depois rede

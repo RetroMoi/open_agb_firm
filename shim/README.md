@@ -86,14 +86,16 @@ wsl -d Ubuntu -u root -- bash /mnt/c/Users/santa/AppData/Local/Temp/opencode/wsl
 wsl -d Ubuntu -u root -- bash /mnt/c/Users/santa/open_agb_firm/shim/test/run_host_test.sh
 ```
 
-## Limitações conhecidas (v1)
+## Limitações conhecidas
 
-- Sem IRQ de SIO real (IF7) e sem tick periódico: jogos/lib que usam
-  `transferAsync`/ISR serial ou esperam eventos em Wait com IRQ habilitado
-  ainda não funcionam; o alvo atual é o fluxo polling (`LinkRawWireless`
-  síncrono / `sendCommand`+`receiveCommandFromAdapter`).
-- Modelo RFU sem tráfego de rede real (hooks vazios): works single-console
-  (login, comandos, host sem clientes, eventos de timeout/desconexão).
-- Tabela de sites gerada offline (descritor `OAFLRFU1`); o scanner C no
-  firmware (genérico para qualquer ROM) ainda não foi portado.
-- Cobertura de instruções trapadas: só loads/stores (sem LDM/STM/DMA).
+- Cobertura de instruções trapadas: só loads/stores (sem LDM/STM/DMA acessando
+  SIO diretamente). O scanner genérico (`wirelessShim=true`) cobre ARM/Thumb
+  com tabela v3 class-indexed e fallback v2; ROM padded ≤ 16 MiB e até 4096
+  sites.
+- O modelo RFU usa a rede RFU1 (`rfu_net.c`) sobre o canal KEYCNT; os pacotes
+  de rede são `12 + plen` bytes (header de 12 + payload real, sem padding).
+  Desempenho/temporização do IR físico (colisões, ruído, latência I2C real)
+  só podem ser avaliados em dois 3DS reais.
+- `rfu_net_poll()` é chamado no início dos comandos RFU e no handler de IRQ
+  comum; jogos que nunca acessam SIO/RFU não geram tráfego de rede (só o
+  probe inicial de INFO, com backoff de 0,5 s se o canal não responder).

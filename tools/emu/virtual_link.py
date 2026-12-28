@@ -47,8 +47,34 @@ def _load_lib():
         lib.simDropped.restype = ctypes.c_uint32
         lib.simSendErr.argtypes = [ctypes.c_void_p]
         lib.simSendErr.restype = ctypes.c_uint32
+        lib.simInitIr.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint16]
+        lib.simInitIr.restype = None
+        lib.simIrWorldReset.argtypes = []
+        lib.simIrWorldReset.restype = None
+        lib.simIrStats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        lib.simIrStats.restype = None
+        lib.simIrNowUs.argtypes = []
+        lib.simIrNowUs.restype = ctypes.c_uint32
         _lib = lib
     return _lib
+
+
+class VirtualIrMedium:
+    """Shared half-duplex IR medium (real rfu_ir.c + simulated SC16IS750).
+
+    Time is derived from the virtual consoles' GBA cycles inside simStep()
+    (the C layer serializes bytes at 115200 bps and services IRQs/Poll)."""
+
+    def __init__(self):
+        self.lib = _load_lib()
+        self.lib.simIrWorldReset()
+        # Statistics kept for API compatibility with VirtualMedium.
+        self.tx_unicast = 0
+        self.tx_broadcast = 0
+        self.tx_missed = 0
+
+    def now_us(self):
+        return int(self.lib.simIrNowUs())
 
 
 class VirtualMedium:
@@ -84,18 +110,25 @@ class VirtualMedium:
 class VirtualLinkNode:
     """ARM11 side of one console's KEYCNT link channel (real C state machine)."""
 
-    def __init__(self, node_id, medium=None, timeout=500000):
+    def __init__(self, node_id, medium=None, timeout=500000, transport='direct'):
         self.lib = _load_lib()
         self.id = node_id
         self.medium = medium
+        self.transport = transport
         self.active = 0
         self.out = 0
-        # SimLink is ~2.5 KB; reserve plenty.
-        self._state = ctypes.create_string_buffer(16384)
-        self._send_cb = SEND_FN(self._send)
-        self.lib.simInit(self._state, timeout, node_id, self._send_cb, None)
-        if medium is not None:
-            medium.attach(self)
+        # SimLink is up to ~5 KB (LinkChannel + LinkRfu + RfuIr + chip); reserve plenty.
+        self._state = ctypes.create_string_buffer(32768)
+        if transport == 'ir':
+            if not isinstance(medium, VirtualIrMedium):
+                raise ValueError("transport='ir' requires a VirtualIrMedium")
+            self._send_cb = None
+            self.lib.simInitIr(self._state, timeout, node_id)
+        else:
+            self._send_cb = SEND_FN(self._send)
+            self.lib.simInit(self._state, timeout, node_id, self._send_cb, None)
+            if medium is not None:
+                medium.attach(self)
 
     def _send(self, ctx, frm, to, data_ptr, length):
         if self.medium is None:
@@ -131,3 +164,11 @@ class VirtualLinkNode:
             'send_err': self.lib.simSendErr(self._state),
             'queued': self.lib.simQueued(self._state),
         }
+
+    def ir_stats(self):
+        out = (ctypes.c_uint32 * 12)()
+        self.lib.simIrStats(self._state, out)
+        keys = ('tx_frames', 'tx_dropped', 'tx_bytes', 'tx_queue_overflow',
+                'rx_bytes', 'rx_delivered', 'rx_bad_frame', 'rx_bad_crc',
+                'i2c_errors', 'irq_count', 'tx_fifo', 'rx_fifo')
+        return dict(zip(keys, (int(v) for v in out)))

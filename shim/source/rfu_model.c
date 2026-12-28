@@ -311,8 +311,10 @@ static void rfu_net_send_data(u16 client_id, u32 ptype, u32 h, const u32 *pload,
 	};
 	for (i = 0; i < plen; i++)
 		pkt.data8[i] = (u8)(pload[i / 4u] >> (8u * (i & 3u)));
-	memset(&pkt.data8[plen], 0, 92 - plen);
-	rfu_send(client_id, pkt.header, 104);
+	// Send only header + real payload bytes (12 + plen); the receiver accepts
+	// any len >= 12 + blen and zero padding is unnecessary (much less airtime
+	// for the real IR transport and the KEYCNT link).
+	rfu_send(client_id, pkt.header, 12u + plen);
 }
 
 bool rfu_is_waiting(void)
