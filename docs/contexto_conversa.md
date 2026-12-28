@@ -767,8 +767,35 @@ lógica de rede.
         modo **async** → ver log (deve completar via IRQ7 sem travar;
         opcional: 0x19 StartHost antes para ficar host). Se o probe clean
         travar/regredir, o encaminhamento de IRQ do `.Lirq` precisa ajuste.
-      - **Depois**: IRQ7/IF7 real (SIO dummy) e tick para modo
-        IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
+      - **Teste hardware IRQ7/IF7 + tick (28/12)**: `rfu_probe_clean` ok
+        (`flags=07FF/07FF`); `LinkRawWireless_demo` START ok, menu A quase
+        tudo ok; `0x25 (SendDataAndWait)` async (10 bytes com dados) → tela
+        branca/travado.
+      - **Fix tick no ISR (28/12 05:59)**: causa raiz = o fluxo async monta o
+        SPI SLAVE dentro do ISR serial do jogo; o dispatcher do libugba
+        (`IRQ_GlobalInterruptHandler`) zera `REG_IME` ao chamar o handler do
+        usuário e só restaura no retorno, então `updateTickState()` (que
+        exigia `REG_IME & 1`) nunca armava o tick → `while
+        (getAsyncState()==WORKING);` do demo girava para sempre. Correção em
+        `sio_model.c: updateTickState()`: condição agora é
+        `rfu_is_waiting() && (siocnt & 0x4000) && (siocnt & 0x0080 /*start*/)
+        && !(siocnt & 1) && (REG_IE & 0x80)`, **sem** exigir IME (o IRQ real
+        do tick fica pendente em IF e é entregue quando o ISR retorna e o IME
+        é restaurado; o start bit evita tick nos acks SO/SI e prioriza o
+        one-shot rápido de 67 ciclos para as palavras seguintes em WAITRESP).
+        Teste host novo `testAsyncSlaveTickInsideIsr()` em
+        `shim/test/test_host.c` (recebimento slave completo do 0x25 async com
+        IME=0 dentro do ISR; passa). Firmware **141.312 bytes (28/12 05:59)**,
+        blob 9.708 bytes. OBS: `LinkRawWireless::_onSerial()` ignora IRQs se
+        `!isSessionActive()` (`state` precisa ser `SERVING`/`CONNECTED`), então
+        no demo é preciso rodar `0x19 (StartHost)` antes de comando async (a
+        lib trava o `while` do demo sem isso, igual no adaptador real).
+        "Include data? no" é válido (envia só o header com a contagem).
+        **Teste do usuário**: backup + copiar firmware → `rfu_probe_clean`
+        (regressão) → demo: START → A → `0x19 (StartHost)` → A → `0x25` →
+        bytes → Include data (yes/no) → modo **async** → esperado `< [notif]
+        28`, `< [param0] 00000F0F`, `< success :)` após ~11 ms.
+      - **Depois**: transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no
         ARM11 (hoje tabela vem pronta do probe); testar com
         `LinkRawWireless_demo.gba`/jogos.

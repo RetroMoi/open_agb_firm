@@ -596,6 +596,107 @@ static void testNetworkPeers(void)
 	CHECK(ok && n == 2 && out[0] == 1u);
 }
 
+// Host-side hooks (see sio_model.c, SHIM_HOST_TEST).
+void shim_host_set_ie(u16 v);
+void shim_host_set_ime(u16 v);
+void shim_host_set_if(u16 v);
+u16  shim_host_get_real_siocnt(void);
+u8   shim_host_get_irq_mode(void);
+u8   shim_host_get_forward_on_tick(void);
+
+static void testAsyncSlaveTickInsideIsr(void)
+{
+	// Reproduces the async 0x25 (SendDataAndWait, clock inversion) receive
+	// phase: the game learns the command response in its serial ISR and
+	// switches SPI to SLAVE inside that ISR. libugba's dispatcher runs the
+	// user handler with REG_IME == 0, so the tick must be armed without
+	// requiring IME (the real SIO IRQ stays pending in IF until the ISR
+	// returns and IME is restored). Without this, the demo busy-waits on
+	// getAsyncState() forever (frozen screen).
+	setupGameState();
+	startAdapter();
+	u32 out[8]; int n, ok;
+	u32 cfg = (4u << 8) | 4u; // timeout=4 frames, rtx_max=4
+	sendCommandEx(0x17, &cfg, 1, 0, out, &n, &ok);
+	CHECK(ok);
+	sendCommandEx(0x19, NULL, 0, 0, out, &n, &ok); // HOST_START -> SERVING
+	CHECK(ok);
+
+	// Inside the game's serial ISR: IME=0, IE7=1.
+	shim_host_set_ie(0x0080);
+	shim_host_set_ime(0);
+
+	// Master side of the async command with bit14 set (one-shot IRQs).
+	CHECK(spiTransfer(0x99660125u, 1, 1, 100) == 0x80000000u); // cmd 0x25, 1 param
+	CHECK(spiTransfer(10u, 1, 1, 100) == 0x80000000u);         // param: bytes=10
+	// Response request -> RESP_DATA ack, 0 params; adapter enters WAITEVENT.
+	CHECK(spiTransfer(0x80000000u, 1, 1, 100) == 0x996600A5u);
+	CHECK(shim_host_get_irq_mode() == 1);          // one-shot queued for the game
+	CHECK(shim_host_get_real_siocnt() == 0x4083u); // real SIO one-shot armed
+
+	// One-shot IRQ forwarded to the game; its ISR switches to SLAVE.
+	shim_host_set_if(0x0080);
+	CHECK(shim_sio_irq_handler() == 0u);
+	CHECK(shim_host_get_irq_mode() == 0);
+	CHECK(t32r(SIODATA) == 0x996600A5u);
+	setBitSiocnt(14, 0); // linkSPI._onSerial -> setInterruptsOff
+	spiActivate(0, 1);   // linkSPI.activate(SLAVE)
+	t32w(SIODATA, 0x80000000u);
+	setBitSiocnt(14, 1);
+	setBitSiocnt(3, 0);
+	setBitSiocnt(7, 1);  // start slave transfer
+	// Tick must be armed even though IME == 0.
+	CHECK(shim_host_get_irq_mode() == 2);
+	CHECK(shim_host_get_real_siocnt() == 0x5081u);
+	CHECK((t16r(SIOCNT) & 0x0080u) != 0);
+
+	// Tick IRQ fires after ~11 ms (resp_timeout); it must be swallowed.
+	tickLines(170);
+	shim_host_set_if(0x0080);
+	CHECK(shim_sio_irq_handler() == 1u);
+	// Timeout transitioned WAITEVENT -> WAITRESP and delivered the first word.
+	CHECK(t32r(SIODATA) == 0x99660128u);
+	CHECK((t16r(SIOCNT) & 0x0080u) == 0); // delivery cleared the start bit
+	CHECK(shim_host_get_irq_mode() == 1);          // one-shot for the game
+	CHECK(shim_host_get_real_siocnt() == 0x4083u);
+
+	// Word 1 (0x99660128: 1 param) -> ISR: reverseAck + next slave transfer.
+	shim_host_set_if(0x0080);
+	CHECK(shim_sio_irq_handler() == 0u);
+	setBitSiocnt(14, 0);
+	CHECK(reverseAck(0));
+	t32w(SIODATA, 0x80000000u);
+	setBitSiocnt(14, 1);
+	setBitSiocnt(3, 0);
+	setBitSiocnt(7, 1);
+	// Word 2 (0x00000F0F) is delivered as soon as the slave waits.
+	CHECK(t32r(SIODATA) == 0x00000F0Fu);
+	CHECK(shim_host_get_irq_mode() == 1);
+	CHECK(shim_host_get_real_siocnt() == 0x4083u);
+
+	// Word 2 -> ISR: reverseAck + ack transfer -> word 3 delivered.
+	shim_host_set_if(0x0080);
+	CHECK(shim_sio_irq_handler() == 0u);
+	setBitSiocnt(14, 0);
+	CHECK(reverseAck(0));
+	t32w(SIODATA, 0x996600A8u);
+	setBitSiocnt(14, 1);
+	setBitSiocnt(3, 0);
+	setBitSiocnt(7, 1);
+	CHECK(t32r(SIODATA) == 0x80000000u);
+	CHECK(shim_host_get_irq_mode() == 1);
+
+	// Word 3 (0x80000000 = DATA_REQUEST_VALUE) -> ISR: last reverseAck, back
+	// to MASTER; no longer waiting, so no tick/one-shot is armed.
+	shim_host_set_if(0x0080);
+	CHECK(shim_sio_irq_handler() == 0u);
+	setBitSiocnt(14, 0);
+	CHECK(reverseAck(1));
+	spiActivate(1, 0);
+	CHECK(shim_host_get_irq_mode() == 0);
+	CHECK((t16r(SIOCNT) & 0x0001u) == 1); // master mode
+}
+
 static void testV2Table(void)
 {
 	// v2 table: entries sorted by instruction address, looked up by LR.
@@ -655,6 +756,7 @@ int main(void)
 	testAdapterIdleAndHost();
 	testWaitEvents();
 	testNetworkPeers();
+	testAsyncSlaveTickInsideIsr();
 	testV2Table();
 
 	if (g_failures)

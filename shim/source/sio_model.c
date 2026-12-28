@@ -191,8 +191,14 @@ static void updateTickState(void)
 	if(SIO->magic != SHIM_STATE_MAGIC) return;
 	const bool waiting = rfu_is_waiting();
 	const u16 sc = SIO->siocnt;
-	const bool want = waiting && (sc & 0x4000u) && !(sc & 0x0001u) &&
-	                  (REG_IME_R & 1u) && (REG_IE_R & 0x0080u);
+	// Nao exigir REG_IME aqui: o setup slave assincrono (transferAsync) roda
+	// dentro do ISR serial do jogo e os dispatchers (libugba/tonc) zeram IME
+	// ao chamar o handler do usuario. O IRQ real do tick fica pendente em IF
+	// e e entregue assim que o ISR retorna e o IME e restaurado.
+	// Exigir o start bit (0x80) evita armar tick durante os acks SO/SI
+	// intermediarios (reverseAcknowledge) e no meio de um transfer master.
+	const bool want = waiting && (sc & 0x4000u) && (sc & 0x0080u) &&
+	                  !(sc & 0x0001u) && (REG_IE_R & 0x0080u);
 	if(want)
 	{
 		if(SIO->irqMode == 0u && !SIO->forwardOnTick)
@@ -202,6 +208,15 @@ static void updateTickState(void)
 		}
 	}
 }
+
+#ifdef SHIM_HOST_TEST
+void shim_host_set_ie(u16 v) { REG_IE_R = v; }
+void shim_host_set_ime(u16 v) { REG_IME_R = v; }
+void shim_host_set_if(u16 v) { REG_IF_R = v; }
+u16  shim_host_get_real_siocnt(void) { return REG_SIOCNT_R; }
+u8   shim_host_get_irq_mode(void) { return SIO->irqMode; }
+u8   shim_host_get_forward_on_tick(void) { return SIO->forwardOnTick; }
+#endif
 
 // Called from the IRQ vector hook (IRQ mode). Returns 0 to forward the IRQ to
 // the BIOS dispatcher (0x128) or 1 to consume it internally (tick).

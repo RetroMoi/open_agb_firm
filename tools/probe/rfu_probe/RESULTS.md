@@ -108,3 +108,35 @@ Conclusões:
   em C no ARM11 (com dataflow por CFG — o scanner linear atual perde acessos
   SIO em cabeçalhos de loop gerados pelo GCC -O2) e o teste com
   `LinkRawWireless_demo.gba`/jogos.
+
+## IRQ7/IF7 real + tick — modo assíncrono (2026-12-28)
+
+Firmware de 00:37 (141.312 bytes, libn3ds `82f4670`, superprojeto `6e07384`):
+
+- `rfu_probe_clean.gba`: passou (`flags=07FF/07FF`, VBlank encaminhado pelo
+  novo `.Lirq` → BIOS 0x128) — regressão OK.
+- `LinkRawWireless_demo.gba`: START ok (`state = AUTHENTICATED P0`); menu A
+  quase tudo ok; `0x25 (SendDataAndWait)` em modo **async** (10 bytes com
+  dados) → **tela branca/travado**.
+
+Causa raiz (corrigida em 28/12 05:59, 141.312 bytes):
+
+- O fluxo async monta o SPI em SLAVE dentro do ISR serial do jogo
+  (`receiveResponseOrFinish` → `transferAsync`). O dispatcher do libugba
+  (`IRQ_GlobalInterruptHandler`) zera `REG_IME` antes de chamar o handler do
+  usuário e só restaura no retorno; `updateTickState()` exigia
+  `REG_IME & 1`, então o tick nunca era armado (irqMode ficava 0) e o
+  `while (getAsyncState() == WORKING);` do demo girava para sempre.
+- `LinkRawWireless::_onSerial()` também ignora IRQs quando `!isSessionActive()`
+  (`state` precisa ser `SERVING`/`CONNECTED`): no demo é obrigatório rodar
+  `0x19 (StartHost)` antes de qualquer comando async (sem isso trava igual;
+  comportamento da lib, não do shim). "Include data? no" é válido (envia só o
+  header com a contagem de bytes, sem palavras de payload); não era a causa.
+- Correção em `sio_model.c: updateTickState()`: não exige mais IME (o IRQ
+  real do tick fica pendente em IF e é entregue quando o ISR retorna e o IME
+  é restaurado) e passa a exigir o start bit (`siocnt & 0x80`) — evita tick
+  no meio dos acks SO/SI (`reverseAcknowledge`) e faz as palavras seguintes
+  em WAITRESP serem entregues pelo one-shot rápido (67 ciclos) em vez do tick
+  (125 µs). Teste host novo `testAsyncSlaveTickInsideIsr()` em
+  `shim/test/test_host.c` cobre o recebimento slave completo do 0x25 async com
+  IME=0 dentro do ISR.
