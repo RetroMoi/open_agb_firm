@@ -5,7 +5,78 @@
 > **LER este arquivo novamente** antes de continuar. Manter o idioma da conversa:
 > português (Brasil).
 
-Última atualização: 2026-12-27
+Última atualização: 2026-12-28
+
+---
+
+## 0. Diretriz atual do usuário (2026-12-28) — prioridade máxima
+
+> "Você vai criar um ambiente virtual de testes até que essa demo funcione, não
+> só essa etapa, mas o objetivo principal de criar comunicação wireless dentro
+> do open_agb_firm. Comece salvando o contexto com essas diretrizes, depois
+> você iniciará passo a passo. Caso haja mais de uma abordagem a ser seguida,
+> tente sempre usar a melhor técnica de programação e evite códigos
+> 'causuísticos'. Lembre que o projeto será usado por vários jogos e consoles.
+> Em relação aos testes, tente criar um ambiente de emulação virtual, para
+> evitar que eu interfira a cada etapa com o hardware original. Caso seja
+> estritamente necessário, pode me chamar, mas tente ser o mais autônomo
+> possível. A cada progresso, faça um commit nas branches dedicadas, e ao
+> finalizar com a demo testável e rodando 100%, me avise."
+
+Consequências práticas (seguir sempre):
+
+1. **Ambiente virtual de testes**: construir um emulador/harness para rodar o
+   `LinkRawWireless_demo.gba` (e outros ROMs) + o shim real (blob ARM7, sites
+   patcheados, tabela v2, cave `0x09F00000`, estado EWRAM) SEM hardware,
+   automatizando teclas e verificação da tela/log. Só chamar o usuário no 3DS
+   quando estritamente necessário (ex.: validação final).
+2. **Autonomia**: não parar para pedir confirmação de próximo passo; planejar,
+   implementar, testar (host + emulador), documentar e commitar.
+3. **Qualidade**: soluções genéricas, limpas e reutilizáveis (o projeto será
+   usado por vários jogos/consoles); evitar gambiarras/código causuístico.
+4. **Commits a cada progresso** nas branches dedicadas (`wireless-adapter` no
+   superprojeto, `oaf-wireless-probe` no `libraries/libn3ds`), com push.
+5. **Objetivo final**: demo 100% funcional no emulador e comunicação wireless
+   real (RFU) no open_agb_firm (transporte de rede pelo canal KEYCNT etc.),
+   validada virtualmente (dois "consoles" no emulador / peer virtual).
+6. **Idioma**: português (Brasil), conciso e técnico.
+
+### Estado imediatamente antes desta diretriz (28/12 05:59)
+
+- `72bac6e` (superprojeto): fix do tick do modo IRQ/async (`updateTickState`
+  não exige IME — o ISR do jogo roda com `REG_IME=0` no dispatcher libugba —
+  e exige start bit `SIOCNT & 0x80`). Firmware `141.312` bytes, 05:59.
+- **Bug de pilha descoberto na análise (PENDENTE de correção)**: em traps SWI
+  executados DENTRO do ISR do jogo (é o que o modo async faz), o handler
+  `shimSwiTrap` empilha 56+8+24=88 bytes em `sp_svc=0x03007FE0` → desce até
+  `0x03007F88`, invadindo a pilha de IRQ ativa (frame do BIOS em
+  `0x03007F88..0x03007F9F` + frame do dispatcher libugba em
+  `0x03007F7C..0x03007F87`). Destrói `lr`/`SPSR`/`IME` salvos → retorno do
+  ISR corrompido (crash/tela branca/hang; "funcionar por acidente" possível).
+  Além disso, o handler de IRQ em C na pilha de IRQ chega a `~0x03007F00`
+  (limite da pilha do sistema, sem margem). Afeta as duas firmwares.
+- Explicação dos testes do usuário: o teste com `0x25` async "que rodou" foi
+  na firmware antiga (00:37), SEM `0x19 StartHost` → estado `AUTHENTICATED` →
+  `LinkRawWireless::_onSerial()` retorna `-3` (`!isSessionActive()`) e o
+  `while (getAsyncState()==WORKING);` do demo trava (log fica cortado; demo
+  não navega mais). No demo, `0x25` async exige sessão ativa (`SERVING` ou
+  `CONNECTED`) → rodar `0x19 (StartHost)` antes. "Include data? no" só manda
+  o header sem payload (1 parâmetro em vez de 1+N); o caminho IRQ/slave é o
+  mesmo.
+- **Plano técnico imediato**: (a) corrigir a pilha: pilha dedicada do shim em
+  EWRAM (`SHIM_STATE_SIZE` 0x2000→0x1800; pilha 2 KiB em
+  `0x0203F800..0x0203FFFF`, topo `0x02040000`; static asserts de tamanho);
+  em `shim_entry.s` trocar `sp` para essa pilha antes de `bl shimTrapC` /
+  `bl shimIrqC` (salvando o sp antigo em `r4`, callee-saved) e restaurar
+  depois; o frame do trap (56 B) continua em `sp_svc` (`0x03007FA8..0x03007FDF`,
+  acima de `0x03007FA0`). (b) Construir ambiente virtual de testes em
+  `tools/emu/` usando **Unicorn 2.1.4** (instalado via apt:
+  `python3-unicorn`, `python3-capstone`): emulador GBA (ARM7TDMI, IRQ/SWI,
+  IO, VCOUNT/VBlank, SIO normal-mode real para o gerador de IRQ do shim,
+  BIOS HLE, teclado, leitura de tela/log), preparo de ROM idêntico ao
+  open_agb_firm (scanner C → tabela v2, patch SWI, blob na cave, vetores
+  overlay + hook SWI/IRQ), cenários automáticos do demo e depois dois
+  "consoles" virtuais + relay RFU para testar comunicação wireless.
 
 ---
 
