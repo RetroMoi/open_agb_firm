@@ -42,6 +42,19 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   site: Thumb `0xDF00 | (0x80+i)` (preserva nada; Thumb não tem cond);
   ARM `(orig & 0xF0000000) | 0x0F000000 | ((0x80+i) << 16)` (preserva cond),
   e instala o hook SWI via PXI (`LGY_setGbaSwiHook`).
+- **Tabela v2 (genérica, sem limite de 128/modo)**: `ShimSiteTableHeader
+  {magic 'SITE', version=2, countThumb, countArm}` seguido de
+  `ShimSiteV2 {addr, origInstr} thumb[countThumb]` e `arm[countArm]`, ambos
+  ordenados por endereço. Todos os sites são patcheados com o mesmo SWI:
+  Thumb `0xDF80` (`SWI #0x80`), ARM `(cond | 0x0F800000)` (`SWI 0x80` nos
+  bits 16-23). O handler calcula o endereço da instrução trapada pelo LR
+  (`(LR&~1)-2` Thumb / `LR-4` ARM) e faz busca binária na tabela do modo
+  (custo ~log2(N) leituras na FCRAM por trap). O firmware monta essa tabela
+  com o scanner C (`source/arm11/scan_sio.c`) quando `wirelessShim=true`
+  no `[advanced]` do config.ini; a tabela v1 (índice) continua suportada
+  para os probes (`OAFLRFU1`). Guarda atual do caminho genérico: ROM
+  padded ≤ 16 MiB (cave em `0x09F00000` precisa ficar fora do ROM), máx
+  4096 sites (cave comporta ~126k).
 
 ## Build e testes
 

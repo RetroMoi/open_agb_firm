@@ -68,6 +68,25 @@ typedef struct
 } ShimSiteTable;
 
 #define SHIM_SITE_TABLE_MAGIC 0x45544953u
+#define SHIM_SITE_TABLE_VERSION1 1u
+#define SHIM_SITE_TABLE_VERSION2 2u
+#define SHIM_SITE_TABLE_MAX_ENTRIES 120000u
+
+// Common header for v1 (probe descriptor) and v2 (scanner/generic) tables.
+typedef struct
+{
+	u32 magic;      // SHIM_SITE_TABLE_MAGIC ('SITE')
+	u32 version;    // SHIM_SITE_TABLE_VERSION1/2
+	u32 countThumb;
+	u32 countArm;
+} ShimSiteTableHeader;
+
+// v2 table entry (arrays sorted by addr: thumb[countThumb] then arm[countArm]).
+typedef struct
+{
+	u32 addr;       // GBA address of the patched instruction
+	u32 origInstr;  // Original instruction bits
+} ShimSiteV2;
 
 // VCOUNT access (0x04000006 on GBA; overridden by the host test harness).
 #ifndef SHIM_HOST_TEST

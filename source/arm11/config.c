@@ -46,7 +46,8 @@
                                                   \
                         "[advanced]\n"            \
                         "saveOverride=false\n"    \
-                        "defaultSave=sram_256k"
+                        "defaultSave=sram_256k\n" \
+                        "wirelessShim=false"
 
 
 
@@ -92,7 +93,8 @@ OafConfig g_oafConfig =
 	// [advanced]
 	false, // saveOverride
 	14,    // defaultSave
-	false  // linkChannel
+	false, // linkChannel
+	false  // wirelessShim
 };
 
 
@@ -264,6 +266,8 @@ static int cfgIniCallback(void *user, const char *section, const char *name, con
 			config->saveOverride = (strcmp(value, "false") == 0 ? false : true);
 		if(strcmp(name, "linkChannel") == 0)
 			config->linkChannel = (strcmp(value, "true") == 0 ? true : false);
+		if(strcmp(name, "wirelessShim") == 0)
+			config->wirelessShim = (strcmp(value, "true") == 0 ? true : false);
 		if(strcmp(name, "defaultSave") == 0)
 		{
 			if(strcmp(value, "eeprom_8k") == 0)

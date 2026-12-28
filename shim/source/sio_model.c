@@ -574,6 +574,25 @@ static void armExec(u32 *const regs, u32 insn, u32 siteAddr)
 	}
 }
 
+static bool findSiteV2(const ShimSiteV2 *const arr, const u32 count,
+                       const u32 addr, u32 *const origOut)
+{
+	u32 lo = 0, hi = count;
+	while(lo < hi)
+	{
+		const u32 mid = (lo + hi) >> 1;
+		const u32 a = arr[mid].addr;
+		if(a == addr)
+		{
+			*origOut = arr[mid].origInstr;
+			return true;
+		}
+		if(a < addr) lo = mid + 1u;
+		else         hi = mid;
+	}
+	return false;
+}
+
 void shim_sio_site(u32 imm, u32 *frame, u32 spsr)
 {
 	sioEnsureInit();
@@ -581,19 +600,46 @@ void shim_sio_site(u32 imm, u32 *frame, u32 spsr)
 
 	const u32 idx = imm & 0x7Fu;
 	const bool thumb = (spsr & 0x20u) != 0;
-	const ShimSiteTable *const tbl = (const ShimSiteTable*)SHIM_SITE_TABLE_BASE;
+	const u8 *const tblBase = (const u8*)SHIM_SITE_TABLE_BASE;
+	const ShimSiteTableHeader *const hdr = (const ShimSiteTableHeader*)tblBase;
 
-	if (tbl->magic == SHIM_SITE_TABLE_MAGIC && tbl->version == 1u)
+	if(hdr->magic == SHIM_SITE_TABLE_MAGIC)
 	{
-		if (thumb)
+		if(hdr->version == SHIM_SITE_TABLE_VERSION2)
 		{
-			if (idx < tbl->countThumb && idx < SHIM_MAX_SITES)
-				thumbExec(frame, (u16)tbl->thumb[idx].origInstr, tbl->thumb[idx].addr);
+			if(hdr->countThumb <= SHIM_SITE_TABLE_MAX_ENTRIES &&
+			   hdr->countArm <= SHIM_SITE_TABLE_MAX_ENTRIES)
+			{
+				const ShimSiteV2 *const thumbArr = (const ShimSiteV2*)(tblBase + sizeof(ShimSiteTableHeader));
+				const ShimSiteV2 *const armArr = thumbArr + hdr->countThumb;
+				const u32 lr = frame[13];
+				const u32 insnAddr = thumb ? ((lr & ~1u) - 2u) : (lr - 4u);
+				u32 orig = 0;
+				if(thumb)
+				{
+					if(findSiteV2(thumbArr, hdr->countThumb, insnAddr, &orig))
+						thumbExec(frame, (u16)orig, insnAddr);
+				}
+				else
+				{
+					if(findSiteV2(armArr, hdr->countArm, insnAddr, &orig))
+						armExec(frame, orig, insnAddr);
+				}
+			}
 		}
-		else
+		else if(hdr->version == SHIM_SITE_TABLE_VERSION1)
 		{
-			if (idx < tbl->countArm && idx < SHIM_MAX_SITES)
-				armExec(frame, tbl->arm[idx].origInstr, tbl->arm[idx].addr);
+			const ShimSiteTable *const tbl = (const ShimSiteTable*)tblBase;
+			if(thumb)
+			{
+				if(idx < tbl->countThumb && idx < SHIM_MAX_SITES)
+					thumbExec(frame, (u16)tbl->thumb[idx].origInstr, tbl->thumb[idx].addr);
+			}
+			else
+			{
+				if(idx < tbl->countArm && idx < SHIM_MAX_SITES)
+					armExec(frame, tbl->arm[idx].origInstr, tbl->arm[idx].addr);
+			}
 		}
 	}
 

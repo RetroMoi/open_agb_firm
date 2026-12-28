@@ -640,12 +640,36 @@ lógica de rede.
         ARM: ex. 0x080134F4 `ldrh r2,[r3,#0x28]`). Firmware recompilou com o
         scanner incluído (133.120 bytes, 23:51; ainda não chamado pelo
         `setupRfuShim`). Commit/push feitos.
-      - **Próximo**: tabela de sites por endereço (busca binária por LR na
-        cave, sem limite de 128/modo) ou índice estendido; ligar o scanner C no
-        `setupRfuShim()` para qualquer ROM (com opção de config, ex.
-        `wirelessShim`), patchear todos os sites e testar com
-        `LinkRawWireless_demo.gba`.
-      - **Depois do probe 4**: IRQ7/IF7 real (SIO dummy) e tick para modo
+      - **Tabela v2 por endereço + integração no firmware (2026-12-27/28,
+        aguardando teste em hardware)**: `shim/include/shim_config.h` ganhou
+        `ShimSiteTableHeader {magic,version,countThumb,countArm}` e
+        `ShimSiteV2 {addr,origInstr}` (v2: arrays thumb/arm ordenados por
+        endereço). `shim/source/sio_model.c` (`shim_sio_site`) detecta
+        `version==2`: calcula `insnAddr` pelo LR salvo em `frame[13]`
+        (`(lr&~1)-2` Thumb / `lr-4` ARM), busca binária (`findSiteV2`) na
+        tabela do modo e emula a instrução original; `version==1` (probe)
+        mantido. Teste host novo `testV2Table()` (Thumb store/load e ARM
+        store por LR + endereço desconhecido) passando. Firmware
+        (`source/arm11/open_agb_firm.c`): `setupRfuShimScanned(rom, size)`
+        roda `sioScanRom()` (malloc até 4096 sites), copia `g_shimBlob` para
+        a cave, monta tabela v2 em `0x09F08000` e patcheia todos os sites
+        com SWI único (Thumb `0xDF80`; ARM `(orig&0xF0000000)|0x0F800000`);
+        exige `romSize <= 0x1F00000` (ROM padded ≤16 MiB, cave livre).
+        Config: novo `wirelessShim` (`bool`, padrão `false`) em
+        `include/arm11/config.h` / `source/arm11/config.c` (seção
+        `[advanced]`; template atualizado). Em `oafInitAndRun`: descritor
+        OAFLRFU1 tem prioridade; se ausente e `wirelessShim=true`, usa o
+        scanner; fallback OAFLSWH1. Blob novo 9.036 bytes; firmware
+        **141.312 bytes (23:54)**. Verificado no host que os 282 sites Thumb
+        do `LinkRawWireless_demo.gba` batem com as instruções originais
+        (patched bytes `80df`). **Próximo teste do usuário**: firmware novo
+        + `C:\Users\santa\references\roms\LinkRawWireless_demo.gba` no SD +
+        `wirelessShim=true` em `[advanced]` do config.ini (`linkChannel=false`);
+        abrir o demo, apertar START (reset/activate do adapter) e ver os logs
+        de login/HELLO e estado `AUTHENTICATED` (comandos síncronos pelo
+        menu A, ex. 0x19 StartHost). Observação: modo async/IRQ do demo
+        ainda não funciona (shim v1 sem IF7/tick).
+      - **Depois**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no
         ARM11 (hoje tabela vem pronta do probe); testar com
@@ -664,15 +688,19 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Próximo passo: **Marco 3b/4 — IRQ de SIO + rede + scanner em C**. Ordem
-sugerida: (1) IRQ7/IF7 real via SIO dummy + tick periódico (para modo
-IRQ/assíncrono e WAITEVENT com IRQ) e um probe específico; (2) transporte RFU
-pelo canal KEYCNT (`linkChannel`: implementar `rfu_net_send()`/`rfu_net_poll()`
-no shim usando o protocolo `link_proto.h` e tratar os comandos RFU no ARM11 —
-enviar/receber pacotes RFU1 entre instâncias ou harness PC); (3) portar o
-scanner de sites para C no ARM11 com dataflow por CFG (o sweep linear perde
-acessos em cabeçalhos de loop; validar contra `scan_sio.py`); (4) testar com
-`LinkRawWireless_demo.gba` e jogos RFU.
+Próximo passo prático (aguardando usuário): **teste genérico com
+LinkRawWireless_demo.gba**. Copiar o firmware novo
+`open_agb_firm.firm` (141.312 bytes, 23:54) para o SD (backup do anterior) e
+`C:\Users\santa\references\roms\LinkRawWireless_demo.gba` (147.808 bytes).
+No `/3ds/open_agb_firm/config.ini`, em `[advanced]`, adicionar/ajustar
+`wirelessShim=true` (e `linkChannel=false`). Abrir o ROM pelo open_agb_firm
+(o load deve demorar um pouco mais: scanner C roda sobre o ROM de 1 MiB) e
+apertar START na tela do demo ("reset wireless adapter"); logs devem mostrar
+login/HELLO funcionando e o estado mudar para `AUTHENTICATED`. Depois testar
+comandos síncronos pelo menu (A → ex. `0x19 StartHost`, `0x13 SystemStatus`,
+`0x27 Wait`); evitar por ora os modos async/IRQ. Enviar fotos da tela/logs
+(ou descrever onde parou). Em seguida: IRQ7/IF7 real + tick, transporte RFU
+pelo canal KEYCNT e testes com jogos.
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)
 

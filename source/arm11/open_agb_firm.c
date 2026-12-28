@@ -43,6 +43,7 @@
 #include "kevent.h"
 #include "shim_blob.h"
 #include "shim_config.h"
+#include "arm11/scan_sio.h"
 
 
 static KHandle g_frameReadyEvent = 0;
@@ -155,6 +156,86 @@ static u32 setupRfuShim(const u32 *const rom, const u32 size)
 		return hdr->handlerAddr;
 	}
 	return 0;
+}
+
+// Generic path (wirelessShim=true): runs the C SIO scanner on the loaded ROM,
+// copies the shim blob to the cave, builds a v2 site table (sorted by address,
+// looked up via LR) at SHIM_SITE_TABLE_BASE, patches every site to SWI 0x80
+// (Thumb 0xDF80 / ARM (cond|0x0F800000)) and returns the handler address.
+#define SHIM_GENERIC_MAX_SITES 4096u
+static u32 setupRfuShimScanned(const u8 *const rom, const u32 size)
+{
+	if(size > (SHIM_CAVE_BASE - 0x08000000u)) return 0; // Cave must be free (ROM <= 16 MiB).
+	if(SHIM_BLOB_SIZE > SHIM_BLOB_MAX || g_shimBlob[0] != 0x4Fu ||
+	   g_shimBlob[1] != 0x41u || g_shimBlob[2] != 0x46u || g_shimBlob[3] != 0x53u)
+		return 0;
+
+	const u32 tableBytesAvail = 0x0A000000u - SHIM_SITE_TABLE_BASE - sizeof(ShimSiteTableHeader);
+	const u32 maxByCave = tableBytesAvail / sizeof(ShimSiteV2);
+	u32 maxSites = (maxByCave < SHIM_GENERIC_MAX_SITES) ? maxByCave : SHIM_GENERIC_MAX_SITES;
+	if(maxSites > SHIM_SITE_TABLE_MAX_ENTRIES) maxSites = SHIM_SITE_TABLE_MAX_ENTRIES;
+
+	SioSite *const sites = (SioSite*)malloc(maxSites * sizeof(SioSite));
+	if(sites == NULL) return 0;
+	SioScanList list = { sites, maxSites, 0u, 0u, 0u };
+	sioScanRom(rom, size, 0x08000000u, &list);
+
+	u32 handler = 0u;
+	if(list.count > 0u && list.dropped == 0u)
+	{
+		u32 countThumb = 0u, countArm = 0u;
+		for(u32 i = 0; i < list.count; i++)
+		{
+			if(sites[i].mode == SIO_SCAN_MODE_THUMB) countThumb++;
+			else                                     countArm++;
+		}
+		if(countThumb <= maxByCave && countArm <= maxByCave &&
+		   (u64)(countThumb + countArm) * sizeof(ShimSiteV2) + sizeof(ShimSiteTableHeader) <= tableBytesAvail)
+		{
+			u8 *const cave = (u8*)(uintptr_t)(LGY_ROM_LOC + (SHIM_CAVE_BASE - 0x08000000u));
+			u8 *const tbl  = (u8*)(uintptr_t)(LGY_ROM_LOC + (SHIM_SITE_TABLE_BASE - 0x08000000u));
+			memcpy(cave, g_shimBlob, SHIM_BLOB_SIZE);
+
+			ShimSiteTableHeader *const th = (ShimSiteTableHeader*)tbl;
+			th->magic = SHIM_SITE_TABLE_MAGIC;
+			th->version = SHIM_SITE_TABLE_VERSION2;
+			th->countThumb = 0u;
+			th->countArm = 0u;
+			ShimSiteV2 *const thumbArr = (ShimSiteV2*)(tbl + sizeof(ShimSiteTableHeader));
+			ShimSiteV2 *const armArr = thumbArr + countThumb;
+
+			for(u32 i = 0; i < list.count; i++)
+			{
+				const SioSite *const s = &sites[i];
+				const u32 off = s->address - 0x08000000u;
+				if(s->mode == SIO_SCAN_MODE_THUMB)
+				{
+					if(off + 2u > size) continue;
+					const u32 n = th->countThumb++;
+					thumbArr[n].addr = s->address;
+					thumbArr[n].origInstr = s->rawInsn & 0xFFFFu;
+					volatile u16 *const p = (volatile u16*)(uintptr_t)(LGY_ROM_LOC + off);
+					*p = 0xDF80u;
+				}
+				else
+				{
+					if(off + 4u > size) continue;
+					const u32 n = th->countArm++;
+					armArr[n].addr = s->address;
+					armArr[n].origInstr = s->rawInsn;
+					volatile u32 *const p = (volatile u32*)(uintptr_t)(LGY_ROM_LOC + off);
+					*p = (s->rawInsn & 0xF0000000u) | 0x0F800000u;
+				}
+			}
+
+			const ShimHeader *const sh = (const ShimHeader*)cave;
+			if(sh->magic == SHIM_MAGIC && sh->version == SHIM_VERSION)
+				handler = sh->handlerAddr;
+		}
+	}
+
+	free(sites);
+	return handler;
 }
 
 static Result loadGbaRom(const char *const path, u32 *const romSizeOut)
@@ -402,8 +483,12 @@ Result oafInitAndRun(void)
 			free(romFilePath);
 
 			// Probe 4: shim RFU (descritor OAFLRFU1 + tabela de sites) ou probe 3
-			// (descritor OAFLSWH1). Instala o hook SWI via PXI apos o switchMode.
+			// (descritor OAFLSWH1). Com wirelessShim=true, qualquer ROM e'
+			// varrida pelo scanner C (tabela v2 por endereco). O hook SWI via
+			// PXI e' instalado apos o switchMode.
 			u32 swiHookAddr = setupRfuShim((const u32*)LGY_ROM_LOC, romSize);
+			if(swiHookAddr == 0u && g_oafConfig.wirelessShim)
+				swiHookAddr = setupRfuShimScanned((const u8*)LGY_ROM_LOC, romSize);
 			if(swiHookAddr == 0u)
 				swiHookAddr = findSwiHookHandler((const u32*)LGY_ROM_LOC, romSize);
 

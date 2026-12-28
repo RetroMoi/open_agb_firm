@@ -108,10 +108,14 @@ Os extras foram conferidos por disassembly (ex.: loops de polling em
 `LinkRawWireless_demo` 0x080003BE e 0x0800093E; código ARM de
 `LinkWireless_demo` 0x080134F4 `ldrh r2,[r3,#0x28]`) — são acessos SIO reais.
 
-> Nota: o shim atual usa índice no imediato do SWI (limite 128 sites por
-> modo); a próxima etapa é trocar para busca por endereço (LR) na tabela de
-> sites (ordenada, na cave) para suportar os 200–1200 sites de jogos reais e
-> ligar o scanner no `setupRfuShim()` para qualquer ROM.
+> Nota: o caminho genérico (`wirelessShim=true` no `[advanced]` do
+> config.ini) já usa o scanner C e a tabela v2 por endereço (busca binária
+> por LR na cave, sem limite de 128/modo): o `setupRfuShimScanned()` em
+> `source/arm11/open_agb_firm.c` varre o ROM, monta a tabela v2 e patcheia
+> todos os sites (Thumb `SWI 0x80` = `0xDF80`; ARM `cond|0x0F800000`).
+> Limite atual: ROM padded ≤ 16 MiB (cave em `0x09F00000` livre) e 4096
+> sites. O descritor `OAFLRFU1` (tabela v1 por índice) continua funcionando
+> para o `rfu_probe`.
 
 ## Validação em ROMs reais (homebrew)
 

@@ -596,6 +596,49 @@ static void testNetworkPeers(void)
 	CHECK(ok && n == 2 && out[0] == 1u);
 }
 
+static void testV2Table(void)
+{
+	// v2 table: entries sorted by instruction address, looked up by LR.
+	u8 *const base = (u8*)SHIM_SITE_TABLE_BASE;
+	ShimSiteTableHeader *const hdr = (ShimSiteTableHeader*)base;
+	ShimSiteV2 *const thumb = (ShimSiteV2*)(base + sizeof(ShimSiteTableHeader));
+	ShimSiteV2 *const arm = thumb + 2;
+	hdr->magic = SHIM_SITE_TABLE_MAGIC;
+	hdr->version = SHIM_SITE_TABLE_VERSION2;
+	hdr->countThumb = 2;
+	hdr->countArm = 1;
+	thumb[0].addr = 0x08001234u; thumb[0].origInstr = 0x6008u;     // str r0,[r1,#0]
+	thumb[1].addr = 0x08001240u; thumb[1].origInstr = 0x8808u;     // ldrh r0,[r1,#0]
+	arm[0].addr = 0x08002000u;   arm[0].origInstr = 0xE5810000u;   // str r0,[r1,#0]
+	volatile u32 *const siodata32State = (volatile u32*)(SHIM_STATE_BASE + 8u);
+
+	// Thumb store lookup via LR = insnAddr + 2.
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[0] = 0xCAFEBABEu; g_regs[1] = 0x04000120u; g_regs[13] = 0x08001236u;
+	shim_sio_site(0x80u, g_regs, 0x20u);
+	CHECK(*siodata32State == 0xCAFEBABEu);
+
+	// Thumb load lookup: ldrh r0,[r1] -> low half of siodata32.
+	*siodata32State = 0xAABBCCDDu;
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[1] = 0x04000120u; g_regs[13] = 0x08001242u;
+	shim_sio_site(0x80u, g_regs, 0x20u);
+	CHECK(g_regs[0] == 0x0000CCDDu);
+
+	// ARM store lookup via LR = insnAddr + 4.
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[0] = 0x13572468u; g_regs[1] = 0x04000120u; g_regs[13] = 0x08002004u;
+	shim_sio_site(0x80u, g_regs, 0x00u);
+	CHECK(*siodata32State == 0x13572468u);
+
+	// Unknown instruction address: no emulation, registers untouched.
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[0] = 0x11111111u; g_regs[1] = 0x04000120u; g_regs[13] = 0x08001246u;
+	shim_sio_site(0x80u, g_regs, 0x20u);
+	CHECK(*siodata32State == 0x13572468u);
+	CHECK(g_regs[0] == 0x11111111u);
+}
+
 int main(void)
 {
 	void *m1 = mmap((void*)SHIM_STATE_BASE, SHIM_STATE_SIZE + 4096, PROT_READ | PROT_WRITE,
@@ -612,6 +655,7 @@ int main(void)
 	testAdapterIdleAndHost();
 	testWaitEvents();
 	testNetworkPeers();
+	testV2Table();
 
 	if (g_failures)
 	{
