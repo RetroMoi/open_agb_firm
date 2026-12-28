@@ -40,6 +40,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include "arm11/scan_sio.h"
 
 // Forward-branch state table. The linear sweep interprets both ARM and Thumb
@@ -73,7 +74,10 @@ typedef struct
 	Pending pend[PEND_SLOTS];
 } Ctx;
 
-static Ctx g_ctx;
+// The scanner workspace (mostly the 1024-entry pending table, ~233 KiB) is
+// allocated temporarily in sioScanRom(). Keeping it out of .bss matters on the
+// 3DS: the ARM11 code/data/bss and the heap share the 512 KiB AXI RAM, and the
+// file browser needs a ~204 KiB DirList allocation from that heap.
 
 // ---------------------------------------------------------------------------
 // ROM access helpers.
@@ -1074,7 +1078,23 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 // ---------------------------------------------------------------------------
 uint32_t sioScanRom(const uint8_t *rom, uint32_t size, uint32_t base, SioScanList *list)
 {
-	Ctx *const c = &g_ctx;
+	if(list == NULL) return 0;
+	if(rom == NULL || size < 4u)
+	{
+		list->count = 0;
+		list->dropped = 0;
+		list->pendingHits = 0;
+		return 0;
+	}
+
+	Ctx *const c = (Ctx*)calloc(1, sizeof(Ctx));
+	if(c == NULL)
+	{
+		list->count = 0;
+		list->dropped = 0;
+		list->pendingHits = 0;
+		return 0;
+	}
 	c->rom = rom;
 	c->size = size;
 	c->base = base;
@@ -1112,5 +1132,7 @@ uint32_t sioScanRom(const uint8_t *rom, uint32_t size, uint32_t base, SioScanLis
 		thumbStep(c, addr, hw, &regs);
 	}
 
-	return list->count;
+	const uint32_t count = list->count;
+	free(c);
+	return count;
 }

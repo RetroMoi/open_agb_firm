@@ -175,10 +175,27 @@ static u32 setupRfuShimScanned(const u8 *const rom, const u32 size)
 	u32 maxSites = (maxByCave < SHIM_GENERIC_MAX_SITES) ? maxByCave : SHIM_GENERIC_MAX_SITES;
 	if(maxSites > SHIM_SITE_TABLE_MAX_ENTRIES) maxSites = SHIM_SITE_TABLE_MAX_ENTRIES;
 
-	SioSite *const sites = (SioSite*)malloc(maxSites * sizeof(SioSite));
+	// AXI RAM is only 512 KiB and the scanner workspace is large, so start
+	// with a 2048-site buffer (57 KiB, enough for the reference ROMs) and
+	// retry with the full capacity only if a ROM really has more SIO sites.
+	u32 cap = maxSites < 2048u ? maxSites : 2048u;
+	SioSite *sites = (SioSite*)malloc(cap * sizeof(SioSite));
 	if(sites == NULL) return 0;
-	SioScanList list = { sites, maxSites, 0u, 0u, 0u };
+	SioScanList list = { sites, cap, 0u, 0u, 0u };
 	sioScanRom(rom, size, 0x08000000u, &list);
+	if(list.dropped != 0u && cap < maxSites)
+	{
+		free(sites);
+		cap = maxSites;
+		sites = (SioSite*)malloc(cap * sizeof(SioSite));
+		if(sites == NULL) return 0;
+		list.sites = sites;
+		list.capacity = cap;
+		list.count = 0u;
+		list.dropped = 0u;
+		list.pendingHits = 0u;
+		sioScanRom(rom, size, 0x08000000u, &list);
+	}
 
 	u32 handler = 0u;
 	if(list.count > 0u && list.dropped == 0u)

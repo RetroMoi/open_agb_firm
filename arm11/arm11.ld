@@ -152,6 +152,11 @@ SECTIONS
 
 	__end__ = ABSOLUTE(.) ;
 
+	/* AXI RAM is only 512 KiB and the newlib heap ends at 0x20000000. The
+	   file browser alone allocates a ~204 KiB DirList, so fail the link if
+	   .bss grows enough to leave less than 224 KiB for the heap. */
+	ASSERT(0x20000000 - __bss_end__ >= 0x38000, "ARM11 .bss leaves too little AXI RAM for the heap")
+
 	/* ==================
 	   ==== Metadata ====
 	   ================== */

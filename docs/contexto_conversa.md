@@ -266,6 +266,29 @@ Consequências práticas (seguir sempre):
   - **Artefatos**: `shim/shim.bin` **13.532 bytes (08:22)**,
     `shim/shim_blob.h` atualizado; `open_agb_firm.firm` **157.696 bytes
     (28/12 08:25)** (rebuild final sem warnings de código).
+  - **CORREÇÃO CRÍTICA 28/12 ~08:45 — "Error: Out of memory" no 3DS real**:
+    o primeiro teste com o firmware de 157.696 bytes mostrou `Error: Out of
+    memory` ao abrir. Causa: `source/arm11/scan_sio.c` tinha `static Ctx
+    g_ctx` com `Pending pend[1024]` = **233.496 bytes em `.bss`** (crescimento
+    de `PEND_SLOTS` 128→1024 no commit `90328bf`; o firmware de 149.504 bytes
+    também estava afetado). O código/rodata/data/bss e o heap novo dividem os
+    512 KiB do AXI RAM (`0x1FF80000..0x20000000`); com `.bss` de 240.212 bytes
+    sobravam só ~128 KiB de heap, mas `filebrowser.c` aloca `DirList` de
+    ~204 KiB (196 KiB `entBuf` + 1000 ponteiros) → `malloc` falha →
+    `RES_OUT_OF_MEM`. Correção: (a) `sioScanRom()` aloca o workspace `Ctx`
+    temporariamente no heap (`calloc`/`free`); (b) `setupRfuShimScanned()`
+    começa com 2048 sites (57 KiB) e só re-aloca/varre de novo até 4096 se
+    `list.dropped != 0`; (c) `arm11/arm11.ld` ganhou `ASSERT(0x20000000 -
+    __bss_end__ >= 0x38000)` para impedir o link se o heap ficar < 224 KiB.
+    Resultado: `.bss` caiu de **240.212 → 6.716 bytes**, heap ~**361,5 KiB**;
+    pico da varredura nos ROMs de referência ~291 KiB (Ctx 233,5 + sites
+    57,3), sobrando ~70 KiB; saída do scanner idêntica nos 6 ROMs (53, 291,
+    1169, 1205, 1259, 641 sites) e testes sintéticos ok; suíte completa do
+    emulador passou de novo. Firmware recompilado: **157.696 bytes
+    (28/12 08:41:38)**, SHA-256
+    `68533967A5574944312F902C8485B1C8A5529D99CD7FABC0AE0A5B25A98213D4`
+    (tamanho igual porque `.bss` é NOLOAD; o binário antigo não deve ser
+    usado).
   - **Validação física pendente (requer usuário)**: copiar
     `open_agb_firm.firm` para o SD (backup do anterior), config
     `[advanced] wirelessShim=true` (implica `linkChannel=true`) e
