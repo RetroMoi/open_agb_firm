@@ -1,0 +1,1132 @@
+#!/usr/bin/env python3
+"""Minimal-but-faithful GBA (ARM7TDMI) emulator harness for running GBA ROMs
+with the open_agb_firm RFU shim, built on Unicorn 2 + Capstone.
+
+What it emulates:
+  * ARM7TDMI CPU (Unicorn: ARMv4T-compatible subset; SWI/IRQ exceptions are
+    driven by Python hooks so the open_agb_firm vector overlay + SWI/IRQ hooks
+    behave exactly like on hardware: hardware vectors live at 0x0..0x1F, SWI
+    goes to 0x08 -> LDR PC,[PC,#12] -> slot 0x1C -> shimSwiTrap; IRQ goes to
+    0x18 -> LDR PC,[PC,#-4] -> slot 0x1C).
+  * BIOS HLE: vectors/IRQ dispatcher (0x128) / SWI dispatcher (0x140) + SWIs
+    used by GBA homebrew (CpuSet/CpuFastSet/RegisterRamReset/Div/Sqrt/Halt/
+    IntrWait/VBlankIntrWait/LZ77/RL/...).
+  * Memory map: BIOS (16 KiB stub), EWRAM 256 KiB, IWRAM 32 KiB (+ 0x03FFFFF8
+    alias of the BIOS RAM page: IFBIOS + user IRQ vector), I/O registers,
+    palette, VRAM, OAM, 32 MiB ROM window (shim blob + site table in the
+    FCRAM cave at 0x09F00000), SRAM 64 KiB.
+  * Timing: cycle counter (approximate: 1 cycle per instruction, decoded per
+    basic block), 1232 cycles/scanline, 228 lines/frame, VCOUNT/VBlank/
+    VCount-match IRQs, HBlank/VBlank flags.
+  * Real SIO block (0x04000120..): normal mode master internal-clock transfer
+    timer (used by the shim as an IRQ generator: 8-bit 2 MHz ~67 cycles,
+    32-bit 256 kHz ~2097 cycles) raising IF7 on completion.
+  * Keypad input (KEYINPUT), DMA immediate transfers (basic), timer registers
+    stored (basic IRQ-less counting where needed by libs).
+"""
+
+import struct
+import time
+
+from unicorn import (
+    Uc, UcError, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE,
+    UC_HOOK_INTR, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_HOOK_MEM_READ_UNMAPPED,
+    UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_MEM_FETCH_UNMAPPED,
+    UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC,
+    UC_MEM_READ, UC_MEM_WRITE,
+)
+from unicorn.arm_const import *
+
+try:
+    from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
+except Exception:  # pragma: no cover
+    Cs = None
+
+# ---------------------------------------------------------------------------
+# Memory map constants
+# ---------------------------------------------------------------------------
+BIOS_BASE = 0x00000000
+BIOS_SIZE = 0x00004000
+EWRAM_BASE = 0x02000000
+EWRAM_SIZE = 0x00040000
+IWRAM_BASE = 0x03000000
+IWRAM_SIZE = 0x00008000
+ALIAS_BASE = 0x03FFF000  # 0x03FFFFF8..0x03FFFFFF mirror 0x03007FF8..0x03007FFF
+ALIAS_SIZE = 0x00001000
+IO_BASE = 0x04000000
+IO_SIZE = 0x00001000
+PAL_BASE = 0x05000000
+PAL_SIZE = 0x00001000
+VRAM_BASE = 0x06000000
+VRAM_SIZE = 0x00020000
+OAM_BASE = 0x07000000
+OAM_SIZE = 0x00001000
+ROM_BASE = 0x08000000
+ROM_SIZE = 0x02000000
+SRAM_BASE = 0x0E000000
+SRAM_SIZE = 0x00010000
+
+CYCLES_PER_LINE = 1232
+LINES_PER_FRAME = 228
+VBLANK_LINE = 160
+FRAME_CYCLES = CYCLES_PER_LINE * LINES_PER_FRAME  # 280896
+
+# Keypad bits (active-high in our API, active-low in KEYINPUT).
+KEY_A = 1 << 0
+KEY_B = 1 << 1
+KEY_SELECT = 1 << 2
+KEY_START = 1 << 3
+KEY_RIGHT = 1 << 4
+KEY_LEFT = 1 << 5
+KEY_UP = 1 << 6
+KEY_DOWN = 1 << 7
+KEY_R = 1 << 8
+KEY_L = 1 << 9
+
+PHI = 0x10
+
+# Real-SIO normal-mode transfer durations (cycles).
+SIO_CYC_2MHZ_8BIT = 67
+SIO_CYC_2MHZ_32BIT = 268
+SIO_CYC_256KHZ_8BIT = 524
+SIO_CYC_256KHZ_32BIT = 2097
+
+BIOS_SWI_DISPATCH = 0x140
+BIOS_IRQ_DISPATCH = 0x128
+
+
+def build_bios_image(handler_addr: int) -> bytes:
+    """16 KiB BIOS stub mimicking open_agb_firm's persistent vector overlay
+    after LGY_setGbaSwiHook(handler_addr) (libn3ds source/arm9/lgy7_code.s +
+    lgy9.c) plus the GBA BIOS SWI (0x140) / IRQ (0x128) dispatchers."""
+    img = bytearray(BIOS_SIZE)
+    # Default: ARM NOPs so stray jumps don't do damage.
+    for off in range(0, BIOS_SIZE, 4):
+        struct.pack_into('<I', img, off, 0xE1A00000)
+    # Vector overlay (see _gba_vector_overlay + LGY_setGbaSwiHook).
+    vec = [
+        0xEA000018,  # 0x00 reset -> BIOS reset path (unused)
+        0xEA000004,  # 0x04 undefined
+        0xE59FF00C,  # 0x08 SWI -> ldr pc, [pc, #0x0C] -> slot 0x1C
+        0xE92D1004,  # 0x0C STOP trampoline
+        0xEF030000,  # 0x10 SWI 03h
+        0xE8BD1004,  # 0x14
+        0xE51FF004,  # 0x18 IRQ -> ldr pc, [pc, #-0x04] -> slot 0x1C
+    ]
+    for i, w in enumerate(vec):
+        struct.pack_into('<I', img, i * 4, w)
+    struct.pack_into('<I', img, 0x1C, handler_addr)
+
+    # BIOS IRQ dispatcher at 0x128 (real GBA BIOS code):
+    irq_code = [
+        0xE92D500F,  # stmfd sp!, {r0-r3, r12, lr}
+        0xE3A00301,  # mov   r0, #0x04000000
+        0xE28FE000,  # add   lr, pc, #0
+        0xE510F004,  # ldr   pc, [r0, #-4]   ; user IRQ handler at 0x03FFFFFC
+        0xE8BD500F,  # ldmfd sp!, {r0-r3, r12, lr}
+        0xE25EF004,  # subs  pc, lr, #4
+    ]
+    for i, w in enumerate(irq_code):
+        struct.pack_into('<I', img, BIOS_IRQ_DISPATCH + i * 4, w)
+
+    # BIOS SWI dispatcher at 0x140: HLE hook at 0x140, then movs pc, lr.
+    struct.pack_into('<I', img, BIOS_SWI_DISPATCH, 0xE1B0F00E)
+    return bytes(img)
+
+
+class Gba:
+    def __init__(self, rom_image: bytes, handler_addr: int = 0x09F00020,
+                 trace_swi: bool = False, trace_io: bool = False):
+        self.uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+        self.trace_swi = trace_swi
+        self.trace_io = trace_io
+        self.handler_addr = handler_addr
+
+        self._map_memory(rom_image)
+        self._reset_state()
+
+        if Cs is not None:
+            self._cs_arm = Cs(CS_ARCH_ARM, CS_MODE_ARM)
+            self._cs_thumb = Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+        else:
+            self._cs_arm = self._cs_thumb = None
+        self._block_cost_cache = {}
+
+        self._install_hooks()
+
+    # ------------------------------------------------------------------
+    # Memory setup
+    # ------------------------------------------------------------------
+    def _map_memory(self, rom_image: bytes):
+        uc = self.uc
+        uc.mem_map(BIOS_BASE, BIOS_SIZE, UC_PROT_ALL)
+        uc.mem_write(BIOS_BASE, build_bios_image(self.handler_addr))
+        uc.mem_map(EWRAM_BASE, EWRAM_SIZE, UC_PROT_ALL)
+        uc.mem_map(IWRAM_BASE, IWRAM_SIZE, UC_PROT_ALL)
+        uc.mem_map(ALIAS_BASE, ALIAS_SIZE, UC_PROT_ALL)
+        uc.mem_map(IO_BASE, IO_SIZE, UC_PROT_ALL)
+        uc.mem_map(PAL_BASE, PAL_SIZE, UC_PROT_ALL)
+        uc.mem_map(VRAM_BASE, VRAM_SIZE, UC_PROT_ALL)
+        uc.mem_map(OAM_BASE, OAM_SIZE, UC_PROT_ALL)
+        uc.mem_map(ROM_BASE, ROM_SIZE, UC_PROT_ALL)
+        uc.mem_map(SRAM_BASE, SRAM_SIZE, UC_PROT_ALL)
+        if len(rom_image) > ROM_SIZE:
+            raise ValueError('ROM image larger than 32 MiB')
+        uc.mem_write(ROM_BASE, rom_image)
+        self.rom_image = rom_image
+
+    def _reset_state(self):
+        # CPU state right after the GBA BIOS hands control to the cartridge.
+        uc = self.uc
+        uc.reg_write(UC_ARM_REG_CPSR, 0x1F)  # System mode, IRQ/FIQ enabled
+        uc.reg_write(UC_ARM_REG_SP, 0x03007F00)
+        # Initialise banked stacks (BIOS: sp_irq=0x03007FA0, sp_svc=0x03007FE0).
+        uc.reg_write(UC_ARM_REG_CPSR, 0x12)
+        uc.reg_write(UC_ARM_REG_SP, 0x03007FA0)
+        uc.reg_write(UC_ARM_REG_CPSR, 0x13)
+        uc.reg_write(UC_ARM_REG_SP, 0x03007FE0)
+        uc.reg_write(UC_ARM_REG_CPSR, 0x1F)
+        for r in range(0, 13):
+            uc.reg_write(UC_ARM_REG_R0 + r, 0)
+        uc.reg_write(UC_ARM_REG_LR, 0)
+        uc.reg_write(UC_ARM_REG_PC, ROM_BASE)  # cartridge entry point
+
+        # Timing.
+        self.cycles = 0
+        self.line = 0
+        self._next_line_cycle = CYCLES_PER_LINE
+        self._stop_cycle = None
+        self.frame_count = 0
+
+        # Interrupt controller.
+        self.ie = 0
+        self.if_ = 0
+        self.ime = 0
+        self.dispstat_ctl = 0
+        self.vblank_flag = 0
+        self.vcount_flag = 0
+        self.ifbios = 0
+        self.irq_count = 0
+
+        # Keypad.
+        self.keys = 0
+        self.keycnt = 0
+
+        # I/O register shadow (truth for reads; mapped IO memory is refreshed
+        # on every read hook). 4 KiB mapped window, registers 0..0x3FF.
+        self.io = bytearray(0x400)
+
+        # Real SIO block (normal mode timer used by the shim as IRQ timer).
+        self.sio_data32 = 0
+        self.sio_data8 = 0
+        self.sio_siocnt = 0
+        self.sio_rcnt = 0
+        self.sio_deadline = None
+
+        # Timers (basic model; see _timer_snapshot).
+        self.tm_reload = [0, 0, 0, 0]
+        self.tm_ctrl = [0, 0, 0, 0]
+        self.tm_start_cycle = [0, 0, 0, 0]
+        self.tm_overflow = [0, 0, 0, 0]
+
+        # DMA regs (basic immediate mode).
+        self.dma_sad = [0, 0, 0, 0]
+        self.dma_dad = [0, 0, 0, 0]
+        self.dma_len = [0, 0, 0, 0]
+        self.dma_ctl = [0, 0, 0, 0]
+
+        # HLE blocking states.
+        self.sleep = None       # dict(kind, pc, flags) while inside Halt/IntrWait
+        self.swi_counts = {}
+
+        # Diagnostics.
+        self.block_count = 0
+        self.last_error = None
+        self._in_hook = False
+        self._pending_code_hooks = {}
+
+        # Sync IFBIOS/IRQ-vector alias page with IWRAM.
+        self._sync_bios_page()
+
+    # ------------------------------------------------------------------
+    # Hooks
+    # ------------------------------------------------------------------
+    def _install_hooks(self):
+        uc = self.uc
+        uc.hook_add(UC_HOOK_BLOCK, self._hook_block)
+        uc.hook_add(UC_HOOK_INTR, self._hook_intr)
+        uc.hook_add(UC_HOOK_CODE, self._hook_swi140,
+                    begin=BIOS_SWI_DISPATCH, end=BIOS_SWI_DISPATCH)
+        uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self._hook_io,
+                    begin=IO_BASE, end=IO_BASE + IO_SIZE - 1)
+        uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_alias_write,
+                    begin=0x03FFFFF8, end=0x03FFFFFF)
+        uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_iwram_biosram_write,
+                    begin=0x03007FF8, end=0x03007FFF)
+        uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED |
+                    UC_HOOK_MEM_FETCH_UNMAPPED, self._hook_unmapped)
+
+    def _hook_unmapped(self, uc, access, addr, size, value, ud):
+        pc = uc.reg_read(UC_ARM_REG_PC)
+        lr = uc.reg_read(UC_ARM_REG_LR)
+        cpsr = uc.reg_read(UC_ARM_REG_CPSR)
+        raise RuntimeError('unmapped access=%d addr=0x%08X size=%d val=0x%X pc=0x%08X lr=0x%08X cpsr=0x%08X mode=0x%X cycles=%d line=%d'
+                           % (access, addr, size, value or 0, pc, lr, cpsr,
+                              cpsr & 0x1F, self.cycles, self.line))
+
+    # ------------------------------------------------------------------
+    # BIOS RAM page alias (0x03FFFFF8..0x03FFFFFF <-> 0x03007FF8..0x03007FFF)
+    # ------------------------------------------------------------------
+    def _sync_bios_page(self):
+        data = bytes(self.uc.mem_read(0x03007FF8, 8))
+        self.uc.mem_write(0x03FFFFF8, data)
+        self.ifbios = struct.unpack_from('<H', data, 0)[0]
+
+    def _sync_ifbios(self):
+        self.ifbios &= 0xFFFF
+        self.uc.mem_write(0x03007FF8, struct.pack('<H', self.ifbios))
+        self.uc.mem_write(0x03FFFFF8, struct.pack('<H', self.ifbios))
+
+    def _hook_alias_write(self, uc, access, addr, size, value, ud):
+        off = addr - 0x03FFFFF8
+        data = struct.pack('<H', value & 0xFFFF) if size == 2 else \
+               (struct.pack('<I', value & 0xFFFFFFFF) if size == 4 else
+                bytes([value & 0xFF]))
+        uc.mem_write(0x03007FF8 + off, data)
+        if off < 2 and size >= 2:
+            self.ifbios = struct.unpack_from('<H', data, 0)[0]
+
+    def _hook_iwram_biosram_write(self, uc, access, addr, size, value, ud):
+        off = addr - 0x03007FF8
+        if size == 2:
+            data = struct.pack('<H', value & 0xFFFF)
+        elif size == 4:
+            data = struct.pack('<I', value & 0xFFFFFFFF)
+        else:
+            data = bytes([value & 0xFF])
+        uc.mem_write(0x03FFFFF8 + off, data)
+        if off < 2 and size >= 2:
+            self.ifbios = struct.unpack_from('<H', data, 0)[0]
+
+    # ------------------------------------------------------------------
+    # Interrupts
+    # ------------------------------------------------------------------
+    def _raise_if(self, bits):
+        self.if_ = (self.if_ | bits) & 0x3FFF
+
+    def _can_deliver_irq(self):
+        if (self.ie & self.if_ & 0x3FFF) == 0 or not (self.ime & 1):
+            return False
+        cpsr = self.uc.reg_read(UC_ARM_REG_CPSR)
+        return (cpsr & 0x80) == 0
+
+    def _inject_irq(self, return_addr):
+        uc = self.uc
+        cpsr = uc.reg_read(UC_ARM_REG_CPSR)
+        uc.reg_write(UC_ARM_REG_CPSR, (cpsr & ~0x3F) | 0x12 | 0x80)
+        uc.reg_write(UC_ARM_REG_LR, (return_addr + 4) & 0xFFFFFFFF)
+        uc.reg_write(UC_ARM_REG_SPSR, cpsr)
+        uc.reg_write(UC_ARM_REG_PC, 0x18)
+        self.irq_count += 1
+
+    # ------------------------------------------------------------------
+    # Timing
+    # ------------------------------------------------------------------
+    def _sio_complete(self):
+        self.sio_deadline = None
+        self.sio_siocnt &= ~0x0080
+        if self.sio_siocnt & 0x4000:
+            self._raise_if(0x0080)
+
+    def _advance_line(self):
+        self.line += 1
+        if self.line >= LINES_PER_FRAME:
+            self.line = 0
+            self.frame_count += 1
+        if self.line == VBLANK_LINE:
+            self.vblank_flag = 1
+            if self.dispstat_ctl & 0x0008:
+                self._raise_if(0x0001)
+        elif self.line == LINES_PER_FRAME - 1:
+            self.vblank_flag = 0
+        lyc = (self.dispstat_ctl >> 8) & 0xFF
+        if self.line == lyc:
+            self.vcount_flag = 1
+            if self.dispstat_ctl & 0x0020:
+                self._raise_if(0x0002)
+        else:
+            self.vcount_flag = 0
+
+    def _next_event_cycle(self):
+        nxt = self._next_line_cycle
+        if self.sio_deadline is not None and self.sio_deadline < nxt:
+            nxt = self.sio_deadline
+        return nxt
+
+    def _advance(self, n):
+        target = self.cycles + n
+        while True:
+            nxt = self._next_event_cycle()
+            if nxt > target:
+                break
+            self.cycles = nxt
+            if self.sio_deadline is not None and self.sio_deadline <= self.cycles:
+                self._sio_complete()
+            if self._next_line_cycle <= self.cycles:
+                self._next_line_cycle += CYCLES_PER_LINE
+                self._advance_line()
+        self.cycles = target
+
+    def _advance_to(self, target_cycles):
+        if target_cycles > self.cycles:
+            self._advance(target_cycles - self.cycles)
+
+    def _wait_until(self, pred, max_frames=120):
+        """Advance emulated time event-by-event until pred() is true (or the
+        frame budget / stop cycle is reached). Used inside Halt/IntrWait and
+        for fast idle."""
+        limit = self.cycles + max_frames * FRAME_CYCLES
+        while not pred():
+            if self._stop_cycle is not None and self.cycles >= self._stop_cycle:
+                return False
+            if self.cycles >= limit:
+                return False
+            self._advance(max(1, self._next_event_cycle() - self.cycles))
+        return True
+
+    # ------------------------------------------------------------------
+    # Instruction block hook
+    # ------------------------------------------------------------------
+    def _block_cost(self, addr, size):
+        uc = self.uc
+        cpsr = uc.reg_read(UC_ARM_REG_CPSR)
+        thumb = bool(cpsr & 0x20)
+        key = (addr, size, thumb)
+        cost = self._block_cost_cache.get(key)
+        if cost is not None:
+            return cost
+        if thumb:
+            n = max(1, size // 2)
+        else:
+            n = max(1, size // 4)
+        cost = n  # 1 cycle per instruction approximation
+        if len(self._block_cost_cache) < 200000:
+            self._block_cost_cache[key] = cost
+        return cost
+
+    def _hook_block(self, uc, addr, size, ud):
+        self.block_count += 1
+        if self.sleep is not None and addr == self.sleep['pc']:
+            self._handle_sleep_at_pc(addr)
+            return
+
+        self._advance(self._block_cost(addr, size))
+
+        if self._stop_cycle is not None and self.cycles >= self._stop_cycle:
+            uc.emu_stop()
+            return
+
+        if self._can_deliver_irq():
+            self._inject_irq(addr)
+
+    # ------------------------------------------------------------------
+    # Sleep (Halt / IntrWait / VBlankIntrWait)
+    # ------------------------------------------------------------------
+    def _handle_sleep_at_pc(self, addr):
+        uc = self.uc
+        s = self.sleep
+        if s is None:
+            return
+        if s['kind'] == 'intrwait':
+            if (self.ifbios & s['flags']) == s['flags']:
+                self.ifbios &= ~s['flags']
+                self._sync_ifbios()
+                self.sleep = None
+                return  # let the block after the SWI execute
+            # Wait for the next enabled interrupt, deliver it (IME forced 1
+            # by IntrWait), and come back here after the IRQ handler returns.
+            if self._stop_cycle is not None and self.cycles >= self._stop_cycle:
+                uc.emu_stop()
+                return
+            ok = self._wait_until(lambda: (self.ie & self.if_) != 0)
+            if self._stop_cycle is not None and self.cycles >= self._stop_cycle and not ok:
+                uc.emu_stop()
+                return
+            if not ok:
+                raise RuntimeError('IntrWait timeout (flags=0x%04X IE=0x%04X IF=0x%04X)'
+                                   % (s['flags'], self.ie, self.if_))
+            if self._can_deliver_irq():
+                self._inject_irq(addr)
+                return
+            # Should not happen (IntrWait forces IME=1); avoid deadlock.
+            raise RuntimeError('IntrWait cannot deliver IRQ (cpsr=0x%08X)'
+                               % uc.reg_read(UC_ARM_REG_CPSR))
+        elif s['kind'] == 'halt':
+            if (self.ie & self.if_) == 0:
+                if self._stop_cycle is not None and self.cycles >= self._stop_cycle:
+                    uc.emu_stop()
+                    return
+                ok = self._wait_until(lambda: (self.ie & self.if_) != 0)
+                if self._stop_cycle is not None and self.cycles >= self._stop_cycle and not ok:
+                    uc.emu_stop()
+                    return
+                if not ok:
+                    raise RuntimeError('Halt timeout (IE=0x%04X IF=0x%04X)'
+                                       % (self.ie, self.if_))
+            self.sleep = None
+            if self._can_deliver_irq():
+                self._inject_irq(addr)
+            return
+
+    # ------------------------------------------------------------------
+    # SWI exception entry (UC_HOOK_INTR)
+    # ------------------------------------------------------------------
+    def _hook_intr(self, uc, intno, ud):
+        cpsr = uc.reg_read(UC_ARM_REG_CPSR)
+        pc = uc.reg_read(UC_ARM_REG_PC)
+        old_cpsr = cpsr
+        # ARM7TDMI SWI exception: SVC mode, ARM state, IRQ disabled,
+        # LR_svc = address after SWI (even), SPSR_svc = old CPSR, PC = 0x08.
+        ret_addr = pc & ~1
+        new_cpsr = (old_cpsr & ~0x3F) | 0x13 | 0x80
+        uc.reg_write(UC_ARM_REG_CPSR, new_cpsr)
+        uc.reg_write(UC_ARM_REG_LR, ret_addr)
+        uc.reg_write(UC_ARM_REG_SPSR, old_cpsr)
+        uc.reg_write(UC_ARM_REG_PC, 0x08)
+        if self.trace_swi:
+            print('[swi] intno=%d pc=0x%08X ret=0x%08X cpsr=0x%08X' %
+                  (intno, pc, ret_addr, old_cpsr))
+
+    # ------------------------------------------------------------------
+    # BIOS SWI dispatcher at 0x140 (HLE)
+    # ------------------------------------------------------------------
+    def _hook_swi140(self, uc, addr, size, ud):
+        lr = uc.reg_read(UC_ARM_REG_LR)
+        spsr = uc.reg_read(UC_ARM_REG_SPSR)
+        if spsr & 0x20:  # Thumb caller
+            swi_addr = (lr & ~1) - 2
+            imm = struct.unpack('<H', bytes(uc.mem_read(swi_addr, 2)))[0] & 0xFF
+        else:
+            swi_addr = lr - 4
+            imm = (struct.unpack('<I', bytes(uc.mem_read(swi_addr, 4)))[0] >> 16) & 0xFF
+        self.swi_counts[imm] = self.swi_counts.get(imm, 0) + 1
+        if self.trace_swi:
+            print('[swi-hle] 0x%02X r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X lr=0x%08X' %
+                  (imm, uc.reg_read(UC_ARM_REG_R0), uc.reg_read(UC_ARM_REG_R1),
+                   uc.reg_read(UC_ARM_REG_R2), uc.reg_read(UC_ARM_REG_R3), lr))
+
+        r0 = uc.reg_read(UC_ARM_REG_R0)
+        r1 = uc.reg_read(UC_ARM_REG_R1)
+        r2 = uc.reg_read(UC_ARM_REG_R2)
+        r3 = uc.reg_read(UC_ARM_REG_R3)
+
+        if imm == 0x00:  # SoftReset
+            # Not normally used by cartridges; treat as error-stop.
+            raise RuntimeError('BIOS SoftReset called at lr=0x%08X' % lr)
+        elif imm == 0x01:  # RegisterRamReset
+            self._bios_register_ram_reset(r0)
+        elif imm == 0x02:  # Halt
+            if (self.ie & self.if_) == 0:
+                self._enter_sleep('halt', lr, spsr)
+        elif imm == 0x03:  # Stop
+            self._enter_sleep('halt', lr, spsr)
+        elif imm == 0x04 or imm == 0x05:  # IntrWait / VBlankIntrWait
+            if imm == 0x05:
+                r0, r1 = 1, 1
+                uc.reg_write(UC_ARM_REG_R0, 1)
+                uc.reg_write(UC_ARM_REG_R1, 1)
+            flags = r1 & 0x3FFF
+            if r0 & 1:
+                self.ifbios &= ~flags
+                self._sync_ifbios()
+            # IntrWait forcefully sets IME = 1.
+            self.ime = 1
+            self.io[0x208] = 1
+            self.io[0x209] = 0
+            if (self.ifbios & flags) == flags:
+                self.ifbios &= ~flags
+                self._sync_ifbios()
+            else:
+                self._enter_sleep('intrwait', lr, spsr, flags=flags)
+        elif imm == 0x06:  # Div
+            self._bios_div(uc, r0, r1)
+        elif imm == 0x07:  # DivArm
+            self._bios_div(uc, r1, r0)
+        elif imm == 0x08:  # Sqrt
+            self._bios_sqrt(uc, r0)
+        elif imm == 0x09:  # ArcTan
+            self._bios_arctan(uc, r0)
+        elif imm == 0x0A:  # ArcTan2
+            self._bios_arctan2(uc, r0, r1)
+        elif imm == 0x0B or imm == 0x0C:  # CpuSet / CpuFastSet
+            self._bios_cpuset(uc, r0, r1, r2, fast=(imm == 0x0C))
+        elif imm == 0x0D:  # GetBiosChecksum
+            uc.reg_write(UC_ARM_REG_R0, 0xBAAE187F)
+            uc.reg_write(UC_ARM_REG_R1, 0)
+            uc.reg_write(UC_ARM_REG_R3, BIOS_SIZE)
+        elif imm == 0x0E:  # BgAffineSet
+            self._bios_xaffine(uc, r0, r1, r2, is_obj=False)
+        elif imm == 0x0F:  # ObjAffineSet
+            self._bios_xaffine(uc, r0, r1, r2, is_obj=True)
+        elif imm == 0x10:  # BitUnPack
+            self._bios_bitunpack(uc, r0, r1, r2)
+        elif imm == 0x11 or imm == 0x12:  # LZ77UnComp (WRAM/VRAM)
+            self._bios_lz77(uc, r0, r1)
+        elif imm == 0x13:  # HuffUnComp
+            self._bios_huffman(uc, r0, r1)
+        elif imm == 0x14 or imm == 0x15:  # RLUnComp (WRAM/VRAM)
+            self._bios_rl(uc, r0, r1)
+        elif imm == 0x16 or imm == 0x17:  # Diff8bitUnFilter (WRAM/VRAM)
+            self._bios_diff(uc, r0, r1, width=1)
+        elif imm == 0x18:  # Diff16bitUnFilter
+            self._bios_diff(uc, r0, r1, width=2)
+        elif imm == 0x19:  # SoundBias
+            pass
+        elif imm == 0x1F:  # MidiKey2Freq
+            self._bios_midikey2freq(uc, r0, r1, r2)
+        elif imm == 0x25:  # MultiBoot
+            raise RuntimeError('BIOS MultiBoot called')
+        else:
+            raise RuntimeError('unimplemented BIOS SWI 0x%02X at lr=0x%08X' % (imm, lr))
+
+        # Normal return: the instruction at 0x140 (movs pc, lr) executes next.
+
+    def _enter_sleep(self, kind, lr, spsr, flags=0):
+        uc = self.uc
+        # Manual SWI return: restore caller CPSR/PC and pause before the
+        # instruction after the SWI executes (block hook handles the wait).
+        # NB: Unicorn ARM takes PC bit0 as the Thumb selector when writing
+        # UC_ARM_REG_PC (writing an even PC clears CPSR.T), so pass lr|1 for
+        # Thumb callers and write CPSR (mode/T) afterwards.
+        thumb = bool(spsr & 0x20)
+        target = (lr & ~1) if thumb else lr
+        uc.reg_write(UC_ARM_REG_PC, target | (1 if thumb else 0))
+        uc.reg_write(UC_ARM_REG_CPSR, spsr)
+        self.sleep = {'kind': kind, 'pc': target, 'flags': flags}
+        uc.emu_stop()
+
+    # ------------------------------------------------------------------
+    # BIOS HLE helpers
+    # ------------------------------------------------------------------
+    def _bios_register_ram_reset(self, flags):
+        uc = self.uc
+        if flags & 0x01:
+            uc.mem_write(EWRAM_BASE, b'\x00' * EWRAM_SIZE)
+        if flags & 0x02:
+            uc.mem_write(IWRAM_BASE, b'\x00' * (IWRAM_SIZE - 0x200))
+        if flags & 0x04:
+            uc.mem_write(PAL_BASE, b'\x00' * 0x400)
+        if flags & 0x08:
+            uc.mem_write(VRAM_BASE, b'\x00' * 0x18000)
+        if flags & 0x10:
+            uc.mem_write(OAM_BASE, b'\x00' * 0x400)
+        if flags & 0x20:
+            # Reset SIO registers.
+            self.sio_siocnt = 0
+            self.sio_rcnt = 0
+            self.sio_data8 = 0
+            self.sio_data32 = 0
+            self.sio_deadline = None
+            self._set16(0x128, 0)
+            self._set16(0x12A, 0)
+        # DISPCNT forced to 0x0080 (forced blank) when bit7 set? Real BIOS
+        # does this on reset when flags & 0x80? Keep simple: clear video regs.
+        if flags & 0x80:
+            self.dispstat_ctl = 0
+            self.line = 0
+            for off in range(0x000, 0x060, 2):
+                self._set16(off, 0)
+
+    def _bios_div(self, uc, num, den):
+        num &= 0xFFFFFFFF
+        den &= 0xFFFFFFFF
+        if num & 0x80000000:
+            num -= 0x100000000
+        if den & 0x80000000:
+            den -= 0x100000000
+        if den == 0:
+            # GBA BIOS: division by zero gives quotient -1 or 1? (rare)
+            q, r = (0xFFFFFFFF if num >= 0 else 0xFFFFFFFF), num & 0xFFFFFFFF
+        else:
+            # truncate toward zero
+            q = abs(num) // abs(den)
+            if (num < 0) != (den < 0):
+                q = -q
+            r = num - q * den
+        uc.reg_write(UC_ARM_REG_R0, q & 0xFFFFFFFF)
+        uc.reg_write(UC_ARM_REG_R1, r & 0xFFFFFFFF)
+        uc.reg_write(UC_ARM_REG_R3, abs(q) & 0xFFFFFFFF)
+
+    def _bios_sqrt(self, uc, v):
+        v &= 0xFFFFFFFF
+        import math
+        s = math.isqrt(v)
+        uc.reg_write(UC_ARM_REG_R0, s & 0xFFFFFFFF)
+        uc.reg_write(UC_ARM_REG_R1, (s * s) & 0xFFFFFFFF)
+        uc.reg_write(UC_ARM_REG_R3, 0)
+
+    def _bios_arctan(self, uc, tan):
+        import math
+        tan &= 0xFFFF
+        t = tan / 32768.0 if tan < 0x8000 else (tan - 0x10000) / 32768.0
+        a = int(round(math.atan(t) * 32768.0 / (math.pi / 2.0)))
+        uc.reg_write(UC_ARM_REG_R0, a & 0xFFFF)
+        uc.reg_write(UC_ARM_REG_R1, tan & 0xFFFF)
+        uc.reg_write(UC_ARM_REG_R3, 0)
+
+    def _bios_arctan2(self, uc, x, y):
+        import math
+        def sx(v):
+            v &= 0xFFFF
+            return v - 0x10000 if v & 0x8000 else v
+        fx, fy = sx(x) / 16384.0, sx(y) / 16384.0
+        a = math.atan2(fy, fx) * 32768.0 / math.pi
+        uc.reg_write(UC_ARM_REG_R0, int(round(a)) & 0xFFFF)
+        uc.reg_write(UC_ARM_REG_R1, x & 0xFFFF)
+        uc.reg_write(UC_ARM_REG_R3, 0x170)
+
+    def _bios_cpuset(self, uc, src, dst, ctrl, fast=False):
+        fixed = bool(ctrl & (1 << 24))
+        width = 4 if (fast or (ctrl & (1 << 26))) else 2
+        count = ctrl & 0x1FFFFF
+        if count == 0:
+            count = 0x200000
+        if fast:
+            count = (count + 7) & ~7
+        src &= 0xFFFFFFFF
+        dst &= 0xFFFFFFFF
+        if fixed:
+            unit = bytes(uc.mem_read(src, width))
+            # Write in chunks to keep memory usage bounded.
+            chunk = unit * 1024
+            total = count * width
+            pos = 0
+            while pos < total:
+                n = min(len(chunk), total - pos)
+                uc.mem_write(dst + pos, chunk[:n])
+                pos += n
+        else:
+            # Forward copy in chunks (GBA CpuSet is a forward copy).
+            remaining = count * width
+            s, d = src, dst
+            step = 0x4000
+            while remaining > 0:
+                n = min(step, remaining)
+                data = bytes(uc.mem_read(s, n))
+                uc.mem_write(d, data)
+                s += n
+                d += n
+                remaining -= n
+
+    def _bios_bitunpack(self, uc, src, dst, info):
+        src_info = struct.unpack('<HH', bytes(uc.mem_read(info, 4)))
+        src_width, dst_width = src_info[0] & 0xFF, (src_info[0] >> 8) & 0xFF
+        data_offset = src_info[1] & 0x8000
+        src_len = struct.unpack('<I', bytes(uc.mem_read(info + 4, 4)))[0]
+        out = bytearray()
+        if src_width == 1 and dst_width in (2, 4, 8):
+            total = src_len * 8
+            for i in range(total):
+                bit = (uc.mem_read(src + (i >> 3), 1)[0] >> (7 - (i & 7))) & 1
+                if dst_width == 2:
+                    out.append(bit * 3)
+                elif dst_width == 4:
+                    out.append(bit * 0xF)
+                else:
+                    out.append(bit * 0xFF)
+        else:
+            raise RuntimeError('BitUnPack widths %d->%d unsupported' % (src_width, dst_width))
+        uc.mem_write(dst, bytes(out))
+
+    def _bios_lz77(self, uc, src, dst):
+        header = struct.unpack('<I', bytes(uc.mem_read(src, 4)))[0]
+        size = header >> 8
+        out = bytearray()
+        p = src + 4
+        while len(out) < size:
+            b = uc.mem_read(p, 1)[0]
+            p += 1
+            if b & 0x80:
+                blen = ((b & 0x7F) >> 4) + 3
+                disp = ((b & 0x0F) << 8)
+                disp |= uc.mem_read(p, 1)[0]
+                p += 1
+                disp += 1
+                for _ in range(blen):
+                    out.append(out[-disp])
+            else:
+                blen = (b & 0x7F) + 1
+                out += bytes(uc.mem_read(p, blen))
+                p += blen
+        uc.mem_write(dst, bytes(out[:size]))
+
+    def _bios_rl(self, uc, src, dst):
+        header = struct.unpack('<I', bytes(uc.mem_read(src, 4)))[0]
+        size = header >> 8
+        out = bytearray()
+        p = src + 4
+        while len(out) < size:
+            b = uc.mem_read(p, 1)[0]
+            p += 1
+            if b & 0x80:
+                blen = (b & 0x7F) + 3
+                out += bytes([uc.mem_read(p, 1)[0]]) * blen
+                p += 1
+            else:
+                blen = (b & 0x7F) + 1
+                out += bytes(uc.mem_read(p, blen))
+                p += blen
+        uc.mem_write(dst, bytes(out[:size]))
+
+    def _bios_huffman(self, uc, src, dst):
+        raise RuntimeError('BIOS HuffmanUnComp not implemented')
+
+    def _bios_diff(self, uc, src, dst, width):
+        header = struct.unpack('<I', bytes(uc.mem_read(src, 4)))[0]
+        size = header >> 8
+        data = bytearray(uc.mem_read(src + 4, size))
+        if width == 1:
+            for i in range(1, len(data)):
+                data[i] = (data[i] + data[i - 1]) & 0xFF
+        else:
+            n = len(data) // 2
+            prev = 0
+            for i in range(n):
+                val = (data[2 * i] | (data[2 * i + 1] << 8))
+                val = (val + prev) & 0xFFFF
+                data[2 * i] = val & 0xFF
+                data[2 * i + 1] = val >> 8
+                prev = val
+        uc.mem_write(dst, bytes(data))
+
+    def _bios_xaffine(self, uc, src, dst, count, is_obj=False):
+        # BgAffineSet/ObjAffineSet: implement the common integer forms.
+        if is_obj:
+            raise RuntimeError('BIOS ObjAffineSet not implemented')
+        raise RuntimeError('BIOS BgAffineSet not implemented')
+
+    def _bios_midikey2freq(self, uc, freq, key, fp):
+        # freq = (key * 2^fp) / (2^fp? ...) simplified (rarely used)
+        raise RuntimeError('BIOS MidiKey2Freq not implemented')
+
+    # ------------------------------------------------------------------
+    # I/O emulation
+    # ------------------------------------------------------------------
+    def _set16(self, off, val):
+        self.io[off] = val & 0xFF
+        self.io[off + 1] = (val >> 8) & 0xFF
+
+    def _get16(self, off):
+        return self.io[off] | (self.io[off + 1] << 8)
+
+    def _dispstat_value(self):
+        v = self.dispstat_ctl & 0xFFF8
+        if self.vblank_flag:
+            v |= 0x0001
+        if self.vcount_flag:
+            v |= 0x0004
+        return v
+
+    def _hook_io(self, uc, access, addr, size, value, ud):
+        off = (addr - IO_BASE) & 0x3FF
+        if access == UC_MEM_WRITE:
+            self._io_write(off, size, value)
+        else:
+            self._io_sync_read(addr, off, size)
+
+    def _io_sync_read(self, addr, off, size):
+        buf = bytearray(self.io[off:off + size])
+        def overlay(reg_off, reg_bytes):
+            for i, b in enumerate(reg_bytes):
+                pos = reg_off - off + i
+                if 0 <= pos < size:
+                    buf[pos] = b
+        if off <= 0x005 and off + size > 0x004:
+            overlay(0x004, struct.pack('<H', self._dispstat_value()))
+        if off <= 0x007 and off + size > 0x006:
+            overlay(0x006, struct.pack('<H', self.line))
+        if off <= 0x12B and off + size > 0x128:
+            overlay(0x128, struct.pack('<H', self.sio_siocnt & 0xFFFF))
+        if off <= 0x131 and off + size > 0x130:
+            overlay(0x130, struct.pack('<H', 0x3FF & ~self.keys))
+        if off <= 0x203 and off + size > 0x202:
+            overlay(0x202, struct.pack('<H', self.if_ & 0xFFFF))
+        # Timer counters (dynamic).
+        for ch in range(4):
+            toff = 0x100 + ch * 4
+            if off <= toff + 1 and off + size > toff:
+                overlay(toff, struct.pack('<H', self._timer_value(ch)))
+        self.uc.mem_write(addr, bytes(buf))
+
+    def _io_write(self, off, size, value):
+        off &= 0x3FF
+        if size == 4 and off == 0x120:
+            self.sio_data32 = value & 0xFFFFFFFF
+            self._store_bytes(0x120, 4, value)
+            return
+        if size == 4:
+            self._store_bytes(off, 4, value)
+            self._io_write16(off, value & 0xFFFF)
+            self._io_write16((off + 2) & 0x3FF, (value >> 16) & 0xFFFF)
+            return
+        if size == 2:
+            self._store_bytes(off, 2, value)
+            self._io_write16(off, value & 0xFFFF)
+            return
+        # size == 1
+        self.io[off] = value & 0xFF
+        if off == 0x301:
+            return  # HALTCNT (ignored)
+        # Single-byte writes: merge with sibling byte for known 16-bit regs.
+        if off in (0x128, 0x129):
+            v = ((value & 0xFF) << (8 if off == 0x129 else 0)) | (self.sio_siocnt & (0xFF00 if off == 0x128 else 0x00FF))
+            self._io_write16(0x128, v)
+
+    def _store_bytes(self, off, size, value):
+        for i in range(size):
+            self.io[off + i] = (value >> (8 * i)) & 0xFF
+
+    def _io_write16(self, off, val):
+        val &= 0xFFFF
+        if off == 0x004:  # DISPSTAT
+            self.dispstat_ctl = val & 0xFFF8
+            self._set16(0x004, self.dispstat_ctl)
+            if (self.dispstat_ctl & 0x0020) and self.line == ((self.dispstat_ctl >> 8) & 0xFF):
+                self.vcount_flag = 1
+                self._raise_if(0x0002)
+            return
+        if off == 0x006:  # VCOUNT read-only
+            return
+        if off == 0x120:
+            self.sio_data32 = (self.sio_data32 & 0xFFFF0000) | val
+            return
+        if off == 0x122:
+            self.sio_data32 = (self.sio_data32 & 0x0000FFFF) | (val << 16)
+            return
+        if off == 0x128:
+            self._sio_write_siocnt(val)
+            return
+        if off == 0x12A:
+            self.sio_data8 = val
+            return
+        if off == 0x130:  # KEYINPUT read-only
+            return
+        if off == 0x132:
+            self.keycnt = val
+            return
+        if off == 0x134:
+            self.sio_rcnt = val
+            return
+        if off == 0x200:
+            self.ie = val & 0x3FFF
+            self._set16(0x200, self.ie)
+            return
+        if off == 0x202:
+            self.if_ &= ~(val & 0x3FFF)
+            return
+        if off == 0x208:
+            self.ime = val & 1
+            self._set16(0x208, self.ime)
+            return
+        if 0x100 <= off <= 0x10E and (off & 3) == 0:
+            ch = (off - 0x100) // 4
+            self.tm_reload[ch] = val
+            self._set16(off, val)
+            return
+        if 0x100 <= off <= 0x10E and (off & 3) == 2:
+            ch = (off - 0x100) // 4
+            self._tm_write_ctrl(ch, val)
+            return
+        # DMA registers.
+        if 0x0B0 <= off <= 0x0DE:
+            self._dma_write16(off, val)
+            return
+        # Default: raw value already stored in self.io (except canonical ones).
+        return
+
+    def _tm_write_ctrl(self, ch, val):
+        enable = bool(val & 0x0080)
+        self.tm_ctrl[ch] = val
+        self._set16(0x100 + ch * 4 + 2, val)
+        if enable and not (val & 0x0004):
+            self.tm_start_cycle[ch] = self.cycles
+            self.tm_overflow[ch] = 0
+
+    def _timer_value(self, ch):
+        ctrl = self.tm_ctrl[ch]
+        if not (ctrl & 0x0080):
+            return self.tm_reload[ch]
+        if ctrl & 0x0004:  # cascade
+            return self.tm_reload[ch]
+        shifts = (0, 6, 8, 10)
+        presc = 1 << shifts[ctrl & 3]
+        elapsed = (self.cycles - self.tm_start_cycle[ch]) // presc
+        return (self.tm_reload[ch] + elapsed) & 0xFFFF
+
+    # -------------------------- DMA -----------------------------------
+    def _dma_write16(self, off, val):
+        base = 0x0B0
+        if off >= 0x0B0:
+            ch = (off - 0x0B0) // 12
+            if ch > 3:
+                return
+            sub = (off - (0x0B0 + ch * 12))
+            if sub == 0:
+                self.dma_sad[ch] = (self.dma_sad[ch] & 0xFFFF0000) | val
+            elif sub == 2:
+                self.dma_sad[ch] = (self.dma_sad[ch] & 0x0000FFFF) | (val << 16)
+            elif sub == 4:
+                self.dma_dad[ch] = (self.dma_dad[ch] & 0xFFFF0000) | val
+            elif sub == 6:
+                self.dma_dad[ch] = (self.dma_dad[ch] & 0x0000FFFF) | (val << 16)
+            elif sub == 8:
+                self.dma_len[ch] = val
+            elif sub == 10:
+                self.dma_ctl[ch] = val
+                self._set16(off, val)
+                if val & 0x8000:
+                    if ((val >> 12) & 3) == 0:
+                        self._dma_run(ch)
+                    else:
+                        # Deferred DMA (VBlank/HBlank): not needed yet; run
+                        # immediately to avoid hanging games that rely on it.
+                        self._dma_run(ch)
+                return
+            self._store_bytes(off, 2, val)
+
+    def _dma_run(self, ch):
+        uc = self.uc
+        ctl = self.dma_ctl[ch]
+        src = self.dma_sad[ch]
+        dst = self.dma_dad[ch]
+        count = self.dma_len[ch]
+        if count == 0:
+            count = 0x10000 if ch == 3 else 0x4000
+        unit = 4 if (ctl & 0x0400) else 2
+        sad_ctl = (ctl >> 7) & 3
+        dad_ctl = (ctl >> 5) & 3
+        dad_reload = (ctl >> 21) & 3
+        for _ in range(count):
+            data = bytes(uc.mem_read(src, unit))
+            uc.mem_write(dst, data)
+            if sad_ctl == 0:
+                src += unit
+            elif sad_ctl == 1:
+                src -= unit
+            if dad_ctl == 0 or dad_ctl == 3:
+                dst += unit
+            elif dad_ctl == 1:
+                dst -= unit
+        self.dma_sad[ch] = src & 0xFFFFFFFF
+        self.dma_dad[ch] = dst & 0xFFFFFFFF
+        if not (ctl & 0x0200):  # not repeating
+            self.dma_ctl[ch] = ctl & ~0x8000
+            self._set16(0x0B0 + ch * 12 + 10, self.dma_ctl[ch])
+
+    # -------------------------- SIO -----------------------------------
+    def _sio_write_siocnt(self, val):
+        old = self.sio_siocnt
+        # Bits: 0 clock select (1=internal), 1 speed (1=2MHz), 2 SI (RO),
+        # 3 SO, 7 start, 12 length (1=32bit), 14 IRQ enable.
+        new = (val & 0x7F8B) | (old & 0x0004)
+        normal = True  # multiplayer not used by the shim/game
+        if normal:
+            if (new & 0x0080) and (new & 0x0001):
+                # Start transfer (internal clock): compute duration.
+                mult = 4 if (new & 0x1000) else 1
+                dur = (SIO_CYC_2MHZ_8BIT if (new & 0x0002) else SIO_CYC_256KHZ_8BIT) * mult
+                self.sio_deadline = self.cycles + dur
+                new |= 0x0080
+            else:
+                if not (new & 0x0080):
+                    self.sio_deadline = None
+            # SI/SO ack logic (same as gpSP serial.c / shim).
+            if new & 0x0001:
+                if (new & 0x0008) and not (old & 0x0008):
+                    new &= ~0x0004
+            else:
+                if (new & 0x0008) and not (old & 0x0008):
+                    new |= 0x0004
+                if not (new & 0x0008) and (old & 0x0008):
+                    new &= ~0x0004
+        self.sio_siocnt = new & 0xFFFF
+
+    # ------------------------------------------------------------------
+    # Public helpers
+    # ------------------------------------------------------------------
+    def get_pc(self):
+        return self.uc.reg_read(UC_ARM_REG_PC)
+
+    def set_keys(self, keys_mask):
+        self.keys = keys_mask & 0x3FF
+
+    def run_cycles(self, cycles):
+        """Run the CPU for at least `cycles` emulated cycles (stops at the
+        next block boundary at or after the target)."""
+        self.run_until_cycle(self.cycles + cycles)
+
+    def run_until_cycle(self, target_cycle):
+        self._stop_cycle = target_cycle
+        uc = self.uc
+        try:
+            while self.cycles < target_cycle:
+                pc = uc.reg_read(UC_ARM_REG_PC)
+                thumb = bool(uc.reg_read(UC_ARM_REG_CPSR) & 0x20)
+                # PC bit0 selects ARM/Thumb state on emu_start in Unicorn.
+                uc.emu_start(pc | (1 if thumb else 0), 0)
+                # emu_start returns on emu_stop (block hook) or error.
+                if self._stop_cycle is not None and self.cycles >= target_cycle:
+                    break
+                if self.sleep is not None:
+                    # emu_stop from _enter_sleep: resume at sleep pc; the
+                    # block hook handles the wait.
+                    continue
+                # Otherwise stopped for another reason; avoid tight spin.
+                break
+        except UcError as e:
+            pc = uc.reg_read(UC_ARM_REG_PC)
+            lr = uc.reg_read(UC_ARM_REG_LR)
+            cpsr = uc.reg_read(UC_ARM_REG_CPSR)
+            self.last_error = (str(e), pc, lr, cpsr, self.cycles, self.line)
+            raise RuntimeError('UcError %s at pc=0x%08X lr=0x%08X cpsr=0x%08X mode=0x%X cycles=%d line=%d'
+                               % (e, pc, lr, cpsr, cpsr & 0x1F, self.cycles, self.line))
+        finally:
+            self._stop_cycle = None
+
+    def run_frames(self, n_frames):
+        target = self.cycles + n_frames * FRAME_CYCLES
+        self.run_until_cycle(target)
+        return self.frame_count
+
+    def wait_frames(self, n_frames, keys=0, hold_cycles=None):
+        """Run frames with keys held; keys are released after n_frames."""
+        self.set_keys(keys)
+        self.run_frames(n_frames)
+        self.set_keys(0)
+
+    def read_mem(self, addr, size):
+        return bytes(self.uc.mem_read(addr, size))
+
+    def write_mem(self, addr, data):
+        self.uc.mem_write(addr, bytes(data))
+
+    # ------------------------------------------------------------------
+    # Screen text extraction (libgba-sprite-engine TextStream uses BG0 with
+    # 8x8 font tiles in charblock 0 and a 32x32 screenblock at SBB 31; tile
+    # index = ASCII code - 32 (CHAR_OFFSET_INDEX)). We find the active BG0
+    # screenblock from BG0CNT and decode the visible 30x20 grid.
+    # ------------------------------------------------------------------
+    def screen_text(self, rows=20, cols=30):
+        bg0cnt = self._get16(0x008)
+        sbb = (bg0cnt >> 8) & 0x1F
+        base = VRAM_BASE + sbb * 0x800
+        lines = []
+        for r in range(rows):
+            chars = []
+            for c in range(cols):
+                ent = struct.unpack('<H', bytes(self.uc.mem_read(base + 2 * (r * 32 + c), 2)))[0]
+                tile = ent & 0x3FF
+                ch = tile + 32 if tile < 96 else 32
+                chars.append(chr(ch) if 32 <= ch < 127 else ' ')
+            lines.append(''.join(chars).rstrip())
+        return '\n'.join(lines)

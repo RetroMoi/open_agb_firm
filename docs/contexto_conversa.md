@@ -63,12 +63,48 @@ Consequências práticas (seguir sempre):
   `CONNECTED`) → rodar `0x19 (StartHost)` antes. "Include data? no" só manda
   o header sem payload (1 parâmetro em vez de 1+N); o caminho IRQ/slave é o
   mesmo.
-- **Feito (28/12 06:20, pendente commit)**: (a) corrigido acima em
-  `shim_entry.s` (`sp` → pilha EWRAM antes de C), `shim_config.h`
-  (`SHIM_STATE_SIZE=0x1800`, `SHIM_STACK_BASE=0x0203F800`,
+- **Feito e commitado (28/12 06:20, `f429378`)**: (a) corrigido acima em
+  `shim_entry.s` (`sp` → pilha EWRAM antes de C em `.Ltrap`/`.Lirq`),
+  `shim_config.h` (`SHIM_STATE_SIZE=0x1800`, `SHIM_STACK_BASE=0x0203F800`,
   `SHIM_STACK_SIZE=0x800`, `SHIM_STACK_TOP=0x02040000`), asserts de tamanho
   em `sio_model.c`/`rfu_model.c`; host tests passam; firmware 141.312 bytes
   (06:20), blob 9.732 bytes.
+- **AMBIENTE VIRTUAL DE TESTES criado e validado (28/12, `tools/emu/`)**:
+  emulador GBA em Python com Unicorn 2.1.4 + Capstone 5 (apt:
+  `python3-unicorn`, `python3-capstone`; `tools/emu/setup_env.sh`):
+  - `gba.py`: CPU ARM7TDMI (Unicorn), memória completa (BIOS stub 16 KiB com
+    overlay de vetores + hooks SWI/IRQ do `LGY_setGbaSwiHook`, EWRAM, IWRAM
+    com alias `0x03FFFFF8..`↔`0x03007FF8..` p/ IFBIOS+vetor IRQ, I/O, paleta,
+    VRAM, OAM, ROM 32 MiB c/ cave em `0x09F00000`, SRAM), BIOS HLE em 0x140
+    (RegisterRamReset, Halt, IntrWait/VBlankIntrWait bloqueantes com
+    sleep-state/IFBIOS, Div/Sqrt/CpuSet/CpuFastSet/LZ77/RL/Diff/BitUnPack…),
+    dispatcher IRQ real em 0x128, exceções SWI/IRQ dirigidas por hooks,
+    tempo por ciclos (~1 ciclo/instrução, 1232 c/linha, 228 linhas/frame,
+    VCOUNT/VBlank/VCount IRQ), bloco SIO real normal-mode c/ timer
+    (67/268/524/2097 ciclos, IF7), KEYINPUT/KEYCNT, DMA imediata, timers
+    básicos, `screen_text()` lê o BG0 do TextStream (tile = ASCII-32).
+    Pegadinha Unicorn: escrever PC com bit0=1 seleciona Thumb (bit0=0 limpa
+    CPSR.T); `emu_start`/retornos usam `pc|1` em Thumb.
+  - `shim_install.py`: replica o firmware (`fixRomPadding`, scanner C →
+    tabela v2, blob na cave, patch SWI `0xDF80`/`(cond|0x0F800000)`).
+  - `demo_driver.py` + `test_demo.py`: automação de teclas/menus do
+    `LinkRawWireless_demo.gba` e 6 cenários — **todos passam** (~15 s):
+    boot, reset/START→AUTHENTICATED, comandos sync (Hello/VersionStatus/
+    SystemStatus/ConfigStatus/StartHost→SERVING/SlotStatus/PollConnections),
+    Wait (0x27 → [notif] 28/[param0] 00000F0F)/SendData(0x24)/ReceiveData(0x26),
+    e **`0x25 (SendDataAndWait)` async sem dados e com dados (3 palavras): 
+    completo com `< [notif] 28`, `< [param0] 00000F0F`, `< success :)` e demo
+    navegável depois (comandos sync seguintes ok)**.
+  - Prova de regressão: com o shim antigo `72bac6e` (sem pilha dedicada) o
+    cenário async falha no emulador com `UC_ERR_INSN_INVALID` em modo IRQ
+    (retorno do ISR corrompido); com `f429378` passa. **A demo 0x25 async
+    está 100% no emulador.**
+  - Rodar: `wsl -d Ubuntu -u root -- bash /mnt/c/Users/santa/open_agb_firm/tools/emu/run_tests.sh`
+    (ou `bash tools/emu/setup_env.sh` p/ preparar deps).
+  - Próximo: transporte RFU (rfu_net_send/rfu_net_poll) pelo canal KEYCNT +
+    ARM11, e no emulador emular o canal KEYCNT / relay virtual para testar
+    dois "consoles" (host + cliente) e a comunicação wireless de ponta a ponta
+    (Broadcast/Connect/SendData/ReceiveData/Wait), depois LinkWireless_demo.
 - **Plano técnico imediato**: (a) corrigir a pilha: pilha dedicada do shim em
   EWRAM (`SHIM_STATE_SIZE` 0x2000→0x1800; pilha 2 KiB em
   `0x0203F800..0x0203FFFF`, topo `0x02040000`; static asserts de tamanho);
