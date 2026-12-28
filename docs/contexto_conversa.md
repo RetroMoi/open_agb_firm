@@ -608,10 +608,12 @@ Consequências práticas (seguir sempre):
           cliente: os 16 pacotes enfileirados são drenados no início do
           comando RFU, a busca termina (`Press START to connect`, servidor
           listado), `START` conecta os dois (`Player #0/#1 (2 total)`) e `A`
-          sincroniza `p1: 11 → 12`; sem erros de protocolo. Script temporário
-          de validação (não faz parte da suíte padrão por levar ~94 s):
-          `AppData/Local/Temp/opencode/stress_qfull_R.py` (lógica equivalente
-          pode ser adicionada depois).
+          sincroniza `p1: 11 → 12`; sem erros de protocolo. Script:
+          `tools/emu/stress_qfull_r.py` (fora da suíte padrão; ~94 s).
+        - FireRed shim vs orig em 200 frames: ambos chegam ao mesmo estágio de
+          boot (f=30..150 `pc=080008BE`, `cb2=080EC835`, tela de copyright;
+          f=180/200 `cb2=080EC885` → `080EC9E9`, `DISPCNT=1040`); o shim
+          executa 116 traps no total (78+ de RFU), sem erros.
       - **Novo firmware (ARM7TDMI fix)**: `open_agb_firm.firm` **161.792 bytes
         (28/12 19:28:39; rebuild limpo às 20:03 gerou SHA-256 idêntico)**,
         SHA-256

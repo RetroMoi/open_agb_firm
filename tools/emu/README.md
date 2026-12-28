@@ -139,7 +139,10 @@ Ruby/Emerald/FireRed rodam 120+ frames no emulador com e sem shim (FireRed
 passa do boot, detecta o Flash e entra na tela de copyright; Emerald/Ruby
 também executam seus traps de RFU e seguem o boot). `test_arm7tdmi_hazards.py`
 cobre as restrições de S-bit do ARM7TDMI que o Unicorn não modela (ver
-`shim/README.md`).
+`shim/README.md`). `stress_qfull_r.py` (opcional, ~90 s, fora da suíte padrão)
+reproduz o cliente com a fila LinkRfu cheia (`recv=16, queued=16,
+dropped>0`) antes de pressionar R e valida busca, conexão e sincronização do
+contador.
 
 **Risco conhecido de colisão de EWRAM**: o estado+stack do shim ocupam os
 8 KiB do topo da EWRAM (`0x0203E000..0x0203FFFF`). Nesta amostra de ROMs
