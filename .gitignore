@@ -15,6 +15,8 @@
 /tools/probe/swi_probe/swi_probe.*
 /tools/probe/rfu_probe/build/
 /tools/probe/rfu_probe/rfu_probe.*
+/tools/probe/cave_probe/build/
+/tools/probe/cave_probe/cave_probe.*
 /shim/build/
 /shim/shim.bin
 /shim/shim.elf
