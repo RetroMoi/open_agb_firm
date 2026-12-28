@@ -172,6 +172,9 @@ typedef struct
 
 #define S ((RfuState*)(SHIM_STATE_BASE + SHIM_RFU_STATE_OFFSET))
 
+// RfuState must fit in the state region and never reach the shim stack.
+typedef char rfu_state_fits[(SHIM_RFU_STATE_OFFSET + sizeof(RfuState) <= SHIM_STATE_SIZE) ? 1 : -1];
+
 #define rfu_prev_data      (S->prev_data)
 #define rfu_comstate       (S->comstate)
 #define rfu_cnt            (S->cnt)

@@ -29,9 +29,15 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   filas de host/cliente (16 pacotes), broadcasts, eventos de Wait.
   Rede via hooks `rfu_net_send()`/`rfu_net_poll()` (stubs fracos por ora;
   depois canal KEYCNT).
-- **Estado mutável**: tudo em EWRAM, base `0x0203E000` (8 KiB; `SioState` em
-  `+0x000`, `RfuState` em `+0x100`), inicializado preguiçosamente pelo magic
-  `"SHIM"` (re-inicializa se algum `RegisterRamReset` limpar a EWRAM). O blob
+- **Estado mutável**: tudo em EWRAM, base `0x0203E000` (6 KiB de estado:
+  `SioState` em `+0x000`, `RfuState` em `+0x100`), inicializado
+  preguiçosamente pelo magic `"SHIM"` (re-inicializa se algum
+  `RegisterRamReset` limpar a EWRAM). Os 2 KiB seguintes
+  (`0x0203F800..0x0203FFFF`, topo `0x02040000`) são a **pilha dedicada do
+  shim**: `shim_entry.s` troca `sp` para ela antes de chamar C em `.Ltrap` e
+  `.Lirq` (guardando o `sp` antigo em `r4`) e restaura depois — assim a pilha
+  SVC do GBA (só 64 B) e a pilha IRQ ativa (frame do BIOS + dispatcher do
+  jogo) nunca são sobrescritas por traps executados dentro de ISRs. O blob
   não tem `.data`/`.bss` (o Makefile falha se aparecer algum).
 - **Cave**: blob em `0x09F00000` (máx 0x8000 bytes; atual ~8,6 KiB), tabela
   de sites em `0x09F08000` (`ShimSiteTable`: magic `SITE`, version 1,

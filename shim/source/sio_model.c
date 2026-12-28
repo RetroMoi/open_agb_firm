@@ -43,6 +43,9 @@ typedef struct
 
 #define SIO ((SioState*)SHIM_STATE_BASE)
 
+// SioState must stay inside the first SHIM_RFU_STATE_OFFSET bytes of state.
+typedef char sio_state_fits[(sizeof(SioState) <= SHIM_RFU_STATE_OFFSET) ? 1 : -1];
+
 // Real SIO block, used only as an IRQ/timer generator (never for data).
 #ifdef SHIM_HOST_TEST
 static u32 g_hSiodata32;

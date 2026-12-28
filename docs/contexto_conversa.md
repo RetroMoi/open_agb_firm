@@ -63,6 +63,12 @@ Consequências práticas (seguir sempre):
   `CONNECTED`) → rodar `0x19 (StartHost)` antes. "Include data? no" só manda
   o header sem payload (1 parâmetro em vez de 1+N); o caminho IRQ/slave é o
   mesmo.
+- **Feito (28/12 06:20, pendente commit)**: (a) corrigido acima em
+  `shim_entry.s` (`sp` → pilha EWRAM antes de C), `shim_config.h`
+  (`SHIM_STATE_SIZE=0x1800`, `SHIM_STACK_BASE=0x0203F800`,
+  `SHIM_STACK_SIZE=0x800`, `SHIM_STACK_TOP=0x02040000`), asserts de tamanho
+  em `sio_model.c`/`rfu_model.c`; host tests passam; firmware 141.312 bytes
+  (06:20), blob 9.732 bytes.
 - **Plano técnico imediato**: (a) corrigir a pilha: pilha dedicada do shim em
   EWRAM (`SHIM_STATE_SIZE` 0x2000→0x1800; pilha 2 KiB em
   `0x0203F800..0x0203FFFF`, topo `0x02040000`; static asserts de tamanho);

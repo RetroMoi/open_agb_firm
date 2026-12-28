@@ -26,9 +26,17 @@ typedef int32_t  s32;
 #define SHIM_SITE_TABLE_BASE  0x09F08000u // Site table written by the ARM11.
 #define SHIM_MAX_SITES        128u        // SWI imm8 index range: 0x80..0xFF.
 
-// Small mutable state region at the top of EWRAM (8 KiB).
+// Top of EWRAM (8 KiB window: 0x0203E000..0x0203FFFF) split into:
+//   [0x0203E000, +SHIM_STATE_SIZE)  mutable state (SioState + RfuState)
+//   [SHIM_STACK_BASE, +SHIM_STACK_SIZE) dedicated shim stack (grows down from
+//   SHIM_STACK_TOP), used for all C calls from the SWI trap / IRQ entry so the
+//   GBA's tiny SVC (64 B) and IRQ stacks are never overrun (traps can run
+//   inside a game IRQ handler, whose saved frame lives on the IRQ stack).
 #define SHIM_STATE_BASE       0x0203E000u
-#define SHIM_STATE_SIZE       0x00002000u
+#define SHIM_STATE_SIZE       0x00001800u
+#define SHIM_STACK_BASE       (SHIM_STATE_BASE + SHIM_STATE_SIZE) // 0x0203F800
+#define SHIM_STACK_SIZE       0x00000800u                          // 2 KiB
+#define SHIM_STACK_TOP        (SHIM_STACK_BASE + SHIM_STACK_SIZE) // 0x02040000
 #define SHIM_STATE_MAGIC      0x4D494853u // "SHIM"
 #define SHIM_RFU_STATE_OFFSET 0x00000100u // RfuState starts here (SioState at base).
 
