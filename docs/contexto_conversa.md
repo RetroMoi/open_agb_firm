@@ -532,6 +532,16 @@ Consequências práticas (seguir sempre):
         `activate()` faz ~225 traps e quebra no primeiro. Se o congelamento
         ocorrer sem nenhum input (nem o menu do open_agb_firm abrir/responder),
         isso não é explicado pelo shim (não há trap antes de A) — pedir log.
+        **Ressalva sobre os logs de 18:42**: o log do cliente mostra
+        `frame=120033` e `link.frames=48` (jogo ativo por ~33 min, ativação
+        concluída), o que não seria possível se o firmware em uso tivesse o
+        hazard S-bit do dd305d6 quebrando já no primeiro trap após A. Ou seja,
+        esses logs provavelmente vieram de uma sessão com firmware anterior
+        (10:41/10:06) — ou o hazard não se manifestou naquela execução — e o
+        relato posterior "trava na tela inicial, antes mesmo de apertar A"
+        corresponde ao teste do dd305d6. De todo modo, o firmware de 19:28
+        corrige as duas causas conhecidas de crash no ARM7TDMI (S-bit e LR) e
+        ainda não foi testado no hardware.
       - **Correção (`shim/source/shim_entry.s`)**: `.Ltrap` agora usa
         `stmdb sp, {lr}^` (sem writeback; grava LR do user em `[sp-4]=X-12`),
         `nop`, `sub sp, sp, #4` (sp_svc = X-12) e, no retorno,
