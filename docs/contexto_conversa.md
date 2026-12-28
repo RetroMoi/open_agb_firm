@@ -553,11 +553,53 @@ Consequências práticas (seguir sempre):
         hardware. Isso corrigiu crashes de fidelidade do emulador: o Digimon
         Battle Spirit escreve no vetor 0x18 da BIOS (entrada nula da tabela;
         no hardware é ignorado) e no emulador sobrescrevia o vetor IRQ,
-        derrubando o jogo em `pc=0x1C`; após a correção, Digimon, Super Mario
-        Advance 2/4, Sonic Advance 2/3, Sonic Battle, Pokémon Ruby/Emerald e
-        FireRed rodam 60+ frames com e sem shim (FireRed/Emerald param no mesmo
-        loop de espera de IRQ em ambos os modos — limitação de fidelidade do
-        emulador, não do shim).
+        derrubando o jogo em `pc=0x1C`. Mais correções de fidelidade feitas
+        na sequência para rodar ROMs comerciais:
+        - `RegisterRamReset` (SWI 01h) agora segue o BIOS real (confirmado no
+          `gba_bios.bin` em 0x9D2-0x9D4): seta `REG_DISPCNT = 0x0080` sempre e
+          espelha a sombra de I/O em `0x04000000..0x0400005F`; sem isso o
+          FireRed bufferizava `SetGpuReg(DISPSTAT)` esperando flush no VBlank
+          e travava no primeiro `WaitForVBlank` (`gMain.intrCheck` nunca era
+          setado; `gMain.callback2` ficava NULL). Não é bug do shim (acontecia
+          sem shim também).
+        - `LZ77` (SWI 11h/12h) reescrito no formato real do BIOS (flag byte
+          com 8 itens: literal ou backref `(len-3, disp-1)`); a versão antiga
+          usava formato de bloco único e estourava `bytearray` no primeiro
+          LZ77 do FireRed.
+        - Memória de save (`0x0E000000`, janela 64 KiB) read-only com
+          `_hook_flash_write`: aceita stores SRAM-like e implementa o command
+          set AMD de Flash 128K (ID `MX29L010` = 0xC2/0x09, ID mode, byte
+          program, erase setor/chip, troca de banco). Sem o ID de Flash o
+          FireRed V1.1 não detecta chip de save (`gFlashMemoryPresent != TRUE`
+          → `SetMainCallback2(NULL)` → loop principal vazio antes da tela de
+          copyright).
+        - Espelhos de IWRAM a cada 32 KiB (`0x03008000..0x03FFEFFF`) com
+          sincronização sob demanda (read hook atualiza o bloco de 32 KiB a
+          partir do IWRAM canônico; write hook encaminha para o canônico e
+          para o alias BIOS-RAM). O FireRed lê `0x030853A8` (= `0x030053A8`)
+          indexando `0xFFFF*8` a partir de `0x030053B0`; no hardware o espelho
+          de IWRAM faz o wrap.
+        - Resultado (120 frames, orig vs shim, sem erros): Digimon Battle
+          Spirit (shim 126 traps), SMA2 (0), SMA4 (0), Pokémon FireRed (shim
+          94 traps; ambos detectam Flash e chegam à tela de copyright com
+          `cb2=0x080EC835`), Emerald (94 traps), Ruby (21 traps), Sonic
+          Advance 2 (116 traps), Sonic Advance 3 (4 traps; PC/VRAM variam um
+          pouco porque o shim responde ao probe de SIO), Sonic Battle (0). O
+          FireRed com shim executa 78 traps na inicialização RFU e segue o
+          boot normalmente.
+        - **Risco conhecido de colisão de EWRAM**: a área de estado+stack do
+          shim (`0x0203E000..0x0203FFFF`, 8 KiB) é usada por jogos
+          comerciais: Digimon Battle Spirit tem variáveis fixas em
+          `0x0203E000`, `0x0203F000` (2 escritas no boot) e `0x0203F800`;
+          FireRed escreve ~111 vezes em `0x0203F177` em 120 frames (dentro de
+          `RfuState.client.pkts[13]`); PMD (32 MiB, sem shim) referencia
+          `0x0203F500`. Para jogos sem wireless é inofensivo (shim não é
+          acionado), mas em sessões wireless desses jogos pode corromper
+          dados. Candidato de correção definitiva: mover estado/stack para a
+          cave FCRAM (ex.: `0x09F20000`) SE o GBA conseguir escrever na região
+          de ROM no open_agb_firm — precisa de ROM de probe no hardware
+          (escrever/ler um padrão em `0x09F20000` e mostrar PASS/FAIL na
+          tela); alternativa: reduzir/realocar a área do shim.
       - **Novo firmware (ARM7TDMI fix)**: `open_agb_firm.firm` **161.792 bytes
         (28/12 19:28:39)**, SHA-256
         `3CC1D88775191B940D44A9DFD26AF6FB93B931D9EC3B9BBE122157B74962BACA`;

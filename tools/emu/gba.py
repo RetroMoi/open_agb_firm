@@ -54,6 +54,8 @@ IWRAM_BASE = 0x03000000
 IWRAM_SIZE = 0x00008000
 ALIAS_BASE = 0x03FFF000  # 0x03FFFFF8..0x03FFFFFF mirror 0x03007FF8..0x03007FFF
 ALIAS_SIZE = 0x00001000
+IWRAM_MIRROR_BASE = 0x03008000  # IWRAM mirrors every 32 KiB up to ALIAS_BASE
+IWRAM_MIRROR_END = 0x03FFF000
 IO_BASE = 0x04000000
 IO_SIZE = 0x00001000
 PAL_BASE = 0x05000000
@@ -175,6 +177,11 @@ class Gba:
         uc.mem_protect(BIOS_BASE, BIOS_SIZE, UC_PROT_READ | UC_PROT_EXEC)
         uc.mem_map(EWRAM_BASE, EWRAM_SIZE, UC_PROT_ALL)
         uc.mem_map(IWRAM_BASE, IWRAM_SIZE, UC_PROT_ALL)
+        # GBA IWRAM (32 KiB) mirrors every 32 KiB across 0x03000000..0x03FFFFFF;
+        # some commercial games index past 0x03007FFF relying on the mirror
+        # (e.g. FireRed reads 0x030853A8 == 0x030053A8). Map the mirror space
+        # and sync 32 KiB chunks on demand (read/write hooks below).
+        uc.mem_map(IWRAM_MIRROR_BASE, IWRAM_MIRROR_END - IWRAM_MIRROR_BASE, UC_PROT_ALL)
         uc.mem_map(ALIAS_BASE, ALIAS_SIZE, UC_PROT_ALL)
         uc.mem_map(IO_BASE, IO_SIZE, UC_PROT_ALL)
         uc.mem_map(PAL_BASE, PAL_SIZE, UC_PROT_ALL)
@@ -183,7 +190,12 @@ class Gba:
         uc.mem_map(ROM_BASE, ROM_SIZE, UC_PROT_ALL)
         # Game Pak ROM mirrors at 0x0A000000 and 0x0C000000 (waitstate 1/2).
         uc.mem_map(ROM_BASE + ROM_SIZE, ROM_SIZE * 2, UC_PROT_ALL)
-        uc.mem_map(SRAM_BASE, SRAM_SIZE, UC_PROT_ALL)
+        # Save memory (0x0E000000..0x0E00FFFF window): read-only at the CPU
+        # level; all stores go through _hook_flash_write (write-prot hook), which
+        # implements SRAM semantics and an AMD-style 128K flash command set
+        # (ID mode /MX29L010 0xC2,0x09/, byte program, sector/chip erase, bank
+        # switch) so commercial games (FireRed/Emerald/...) detect a flash chip.
+        uc.mem_map(SRAM_BASE, SRAM_SIZE, UC_PROT_READ)
         if len(rom_image) > ROM_SIZE:
             raise ValueError('ROM image larger than 32 MiB')
         uc.mem_write(ROM_BASE, rom_image)
@@ -218,6 +230,16 @@ class Gba:
         self._stop_cycle = None
         self._next_timer_sync = 0
         self.frame_count = 0
+
+        # Save memory: 128 KiB flash backing store (two 64 KiB banks), exposed
+        # through the 64 KiB window at SRAM_BASE. Initial state is erased (0xFF).
+        self.flash_data = bytearray(b'\xFF' * (SRAM_SIZE * 2))
+        self.flash_bank = 0
+        self.flash_id_mode = False
+        self.flash_stage = 0
+        self.flash_program_pending = False
+        self.flash_bank_pending = False
+        uc.mem_write(SRAM_BASE, b'\xFF' * SRAM_SIZE)
 
         # Interrupt controller.
         self.ie = 0
@@ -293,6 +315,12 @@ class Gba:
                     begin=0x03FFFFF8, end=0x03FFFFFF)
         uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_iwram_biosram_write,
                     begin=0x03007FF8, end=0x03007FFF)
+        # IWRAM mirrors: refresh the 32 KiB chunk from canonical IWRAM before a
+        # read; forward writes to canonical IWRAM (and BIOS-RAM alias at the end).
+        uc.hook_add(UC_HOOK_MEM_READ, self._hook_iwram_mirror_read,
+                    begin=IWRAM_MIRROR_BASE, end=IWRAM_MIRROR_END - 1)
+        uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_iwram_mirror_write,
+                    begin=IWRAM_MIRROR_BASE, end=IWRAM_MIRROR_END - 1)
         uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED |
                     UC_HOOK_MEM_FETCH_UNMAPPED, self._hook_unmapped)
         # GBA BIOS and Game Pak ROM are read-only: ignore CPU writes like the
@@ -301,6 +329,101 @@ class Gba:
                     begin=BIOS_BASE, end=BIOS_BASE + BIOS_SIZE - 1)
         uc.hook_add(UC_HOOK_MEM_WRITE_PROT, self._hook_rom_write_prot,
                     begin=ROM_BASE, end=ROM_BASE + ROM_SIZE * 3 - 1)
+        uc.hook_add(UC_HOOK_MEM_WRITE_PROT, self._hook_flash_write,
+                    begin=SRAM_BASE, end=SRAM_BASE + SRAM_SIZE - 1)
+
+    # ------------------------------------------------------------------
+    # Save memory: SRAM + minimal 128K AMD flash command set (MX29L010 ID)
+    # ------------------------------------------------------------------
+    def _flash_sync_window(self):
+        base = self.flash_bank * SRAM_SIZE
+        self.uc.mem_write(SRAM_BASE, bytes(self.flash_data[base:base + SRAM_SIZE]))
+        if self.flash_id_mode:
+            # MX29L010 (Macronix 1M flash): maker 0xC2, device 0x09
+            self.uc.mem_write(SRAM_BASE, bytes([0xC2, 0x09]))
+
+    def _hook_flash_write(self, uc, access, addr, size, value, ud):
+        off = (addr - SRAM_BASE) & 0xFFFF
+        for i in range(size):
+            self._flash_write_byte((off + i) & 0xFFFF, (value >> (8 * i)) & 0xFF)
+        return True  # handled: swallow the raw CPU store
+
+    def _flash_write_byte(self, off, b):
+        f = self
+        if f.flash_stage == 0:
+            if off == 0x5555 and b == 0xAA:
+                f.flash_stage = 1
+                return
+        elif f.flash_stage == 1:
+            if off == 0x2AAA and b == 0x55:
+                f.flash_stage = 2
+                return
+            f.flash_stage = 0
+        elif f.flash_stage == 2:
+            f.flash_stage = 0
+            if off != 0x5555:
+                pass  # fall through to plain store below
+            elif b == 0x90:
+                f.flash_id_mode = True
+                f._flash_sync_window()
+                return
+            elif b == 0xF0:
+                f.flash_id_mode = False
+                f._flash_sync_window()
+                return
+            elif b == 0xA0:
+                f.flash_program_pending = True
+                return
+            elif b == 0x80:
+                f.flash_stage = 3
+                return
+            elif b == 0xB0:
+                f.flash_bank_pending = True
+                return
+            else:
+                return
+        elif f.flash_stage == 3:
+            if off == 0x5555 and b == 0xAA:
+                f.flash_stage = 4
+            else:
+                f.flash_stage = 0
+            return
+        elif f.flash_stage == 4:
+            if off == 0x2AAA and b == 0x55:
+                f.flash_stage = 5
+            else:
+                f.flash_stage = 0
+            return
+        elif f.flash_stage == 5:
+            f.flash_stage = 0
+            if b == 0x10:
+                f.flash_data[:] = b'\xFF' * len(f.flash_data)
+                f._flash_sync_window()
+            elif b == 0x30:
+                base = f.flash_bank * SRAM_SIZE + (off & ~0xFFF)
+                f.flash_data[base:base + 0x1000] = b'\xFF' * 0x1000
+                f._flash_sync_window()
+            return
+        if f.flash_program_pending:
+            f.flash_program_pending = False
+            if not f.flash_id_mode:
+                idx = f.flash_bank * SRAM_SIZE + off
+                f.flash_data[idx] &= b
+                uc = f.uc
+                uc.mem_write(SRAM_BASE + off, bytes([f.flash_data[idx]]))
+            return
+        if f.flash_bank_pending:
+            f.flash_bank_pending = False
+            if off == 0:
+                f.flash_bank = b & 1
+                f._flash_sync_window()
+            return
+        if f.flash_id_mode:
+            return
+        # Plain SRAM-like store (no flash unlock sequence seen).
+        idx = f.flash_bank * SRAM_SIZE + off
+        f.flash_data[idx] = b
+        f.uc.mem_write(SRAM_BASE + off, bytes([b]))
 
     def _hook_rom_write_prot(self, uc, access, addr, size, value, ud):
         # Return True: the access is "handled" (silently dropped) and the CPU
@@ -352,6 +475,23 @@ class Gba:
         uc.mem_write(0x03FFFFF8 + off, data)
         if off < 2 and size >= 2:
             self.ifbios = struct.unpack_from('<H', data, 0)[0]
+
+    def _hook_iwram_mirror_read(self, uc, access, addr, size, value, ud):
+        mirror = addr & ~0x7FFF
+        if mirror < IWRAM_MIRROR_BASE:
+            mirror = IWRAM_MIRROR_BASE
+        n = min(IWRAM_SIZE, IWRAM_MIRROR_END - mirror)
+        uc.mem_write(mirror, bytes(uc.mem_read(IWRAM_BASE, n)))
+
+    def _hook_iwram_mirror_write(self, uc, access, addr, size, value, ud):
+        off = addr & 0x7FFF
+        v = int(value) & ((1 << (8 * size)) - 1)
+        data = v.to_bytes(size, 'little')
+        uc.mem_write(IWRAM_BASE + off, data)
+        if off >= 0x7FF8:
+            uc.mem_write(0x03FFFFF8 + (off - 0x7FF8), data)
+            if off == 0x7FF8 and size >= 2:
+                self.ifbios = v & 0xFFFF
 
     # ------------------------------------------------------------------
     # Interrupts
@@ -767,6 +907,13 @@ class Gba:
     # ------------------------------------------------------------------
     def _bios_register_ram_reset(self, flags):
         uc = self.uc
+        # Real GBA BIOS (SWI 01h at 0x9C2) always sets REG_DISPCNT = 0x0080
+        # (forced blank) first, before checking any flag. Games rely on this:
+        # FireRed's SetGpuReg() only writes GPU registers immediately while
+        # DISPCNT has the forced-blank bit, and buffers them for VBlank
+        # otherwise (which deadlocks at the first WaitForVBlank if DISPCNT
+        # was left at 0 by the HLE).
+        self._set16(0x000, 0x0080)
         if flags & 0x01:
             uc.mem_write(EWRAM_BASE, b'\x00' * EWRAM_SIZE)
         if flags & 0x02:
@@ -786,14 +933,17 @@ class Gba:
             self.sio_deadline = None
             self._set16(0x128, 0)
             self._set16(0x12A, 0)
-        # DISPCNT forced to 0x0080 (forced blank) when bit7 set? Real BIOS
-        # does this on reset when flags & 0x80? Keep simple: clear video regs.
         if flags & 0x80:
             self.dispstat_ctl = 0
             self.line = 0
-            for off in range(0x000, 0x060, 2):
+            for off in range(0x004, 0x060, 2):
                 self._set16(off, 0)
         self._io_dirty = True
+        # HLE stores to self.io do not go through the CPU store path; push the
+        # regular I/O shadow (DISPCNT at 0x000, DISPSTAT..SOUND at 0x004..0x05F)
+        # into the mapped I/O page as well, so CPU reads see the reset values.
+        for off in range(0x000, 0x060, 2):
+            uc.mem_write(IO_BASE + off, struct.pack('<H', self._get16(off)))
         self._sync_io_mapped()
 
     def _bios_div(self, uc, num, den):
@@ -920,25 +1070,38 @@ class Gba:
         uc.mem_write(dst, bytes(out))
 
     def _bios_lz77(self, uc, src, dst):
+        # GBA BIOS LZ77 (SWI 11h/12h): 4-byte header (0x10, size 24-bit LE),
+        # then groups of 8 items preceded by a flag byte (MSB first):
+        #   flag bit 0 -> literal byte
+        #   flag bit 1 -> 2 bytes: len = (b0 >> 4) + 3, disp = ((b0 & 0xF)<<8 | b1) + 1
         header = struct.unpack('<I', bytes(uc.mem_read(src, 4)))[0]
         size = header >> 8
         out = bytearray()
         p = src + 4
         while len(out) < size:
-            b = uc.mem_read(p, 1)[0]
+            flags = uc.mem_read(p, 1)[0]
             p += 1
-            if b & 0x80:
-                blen = ((b & 0x7F) >> 4) + 3
-                disp = ((b & 0x0F) << 8)
-                disp |= uc.mem_read(p, 1)[0]
-                p += 1
-                disp += 1
-                for _ in range(blen):
-                    out.append(out[-disp])
-            else:
-                blen = (b & 0x7F) + 1
-                out += bytes(uc.mem_read(p, blen))
-                p += blen
+            for _ in range(8):
+                if len(out) >= size:
+                    break
+                if flags & 0x80:
+                    b0 = uc.mem_read(p, 1)[0]
+                    b1 = uc.mem_read(p + 1, 1)[0]
+                    p += 2
+                    blen = (b0 >> 4) + 3
+                    disp = (((b0 & 0x0F) << 8) | b1) + 1
+                    if disp > len(out):
+                        # Invalid stream (or reference into pre-existing
+                        # destination bytes): keep going with zeros instead of
+                        # crashing the emulator.
+                        out += b'\x00' * blen
+                    else:
+                        for _ in range(blen):
+                            out.append(out[-disp])
+                else:
+                    out.append(uc.mem_read(p, 1)[0])
+                    p += 1
+                flags = (flags << 1) & 0xFF
         uc.mem_write(dst, bytes(out[:size]))
 
     def _bios_rl(self, uc, src, dst):

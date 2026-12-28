@@ -20,9 +20,19 @@ wireless entre dois "consoles" virtuais e o transporte IR real do firmware
     **overlay de vetores persistente + hook SWI/IRQ** do `LGY_setGbaSwiHook`
     (0x08→0x1C→`shimSwiTrap`, 0x18→0x1C→`shimSwiTrap`), EWRAM 256 KiB,
     IWRAM 32 KiB (com alias `0x03FFFFF8..0x03FFFFFF` ↔ `0x03007FF8..`:
-    IFBIOS + vetor de IRQ do usuário), I/O, paleta, VRAM, OAM, janela de ROM
+    IFBIOS + vetor de IRQ do usuário, e espelhos de IWRAM a cada 32 KiB em
+    `0x03008000..0x03FFEFFF` sincronizados sob demanda — jogos comerciais
+    indexam além de `0x03007FFF` contando com o espelho, ex.: FireRed lê
+    `0x030853A8` = `0x030053A8`), I/O, paleta, VRAM, OAM, janela de ROM
     de 32 MiB (cave do shim em `0x09F00000`) com espelhos em `0x0A000000` e
-    `0x0C000000` (Wait State 1/2, usados por jogos comerciais), SRAM.
+    `0x0C000000` (Wait State 1/2, usados por jogos comerciais), SRAM/Flash.
+    A memória de save (`0x0E000000`, janela de 64 KiB) é read-only para a CPU:
+    todos os stores passam por `_hook_flash_write`, que aceita escritas
+    SRAM-like e implementa o comando set AMD de Flash 128K (ID `MX29L010`
+    0xC2/0x09, leitura de ID, byte program, erase de setor/chip, troca de
+    banco) — sem isso o FireRed V1.1 não detecta o chip de save
+    (`gFlashMemoryPresent != TRUE` → `SetMainCallback2(NULL)` → loop vazio
+    antes da tela de copyright).
     BIOS e ROM são **somente leitura** para a CPU (páginas `UC_PROT_READ|EXEC`
     + hook `UC_HOOK_MEM_WRITE_PROT` que descarta a escrita, como no GBA real;
     DMA/CpuSet também ignoram destinos em ROM/BIOS). Isso é fidelidade
@@ -37,7 +47,13 @@ wireless entre dois "consoles" virtuais e o transporte IR real do firmware
     `0x03007FF8`, IME forçado a 1, limpa flags ao retornar), `Div/DivArm`,
     `Sqrt`, `ArcTan/ArcTan2`, `CpuSet/CpuFastSet`, `BitUnPack`, `LZ77`,
     `RL`, `Diff8/16`, `SoundBias`, etc.; IRQ dispatcher `0x128` é o código
-    real da BIOS (`stmfd/ldr pc,[0x03FFFFFC]/subs pc,lr,#4`). Durante o sleep
+    real da BIOS (`stmfd/ldr pc,[0x03FFFFFC]/subs pc,lr,#4`). `RegisterRamReset`
+    segue o BIOS real: seta `REG_DISPCNT = 0x0080` (forced blank) sempre e
+    espelha a sombra de I/O em `0x04000000..0x0400005F` (sem isso o FireRed
+    bufferiza `SetGpuReg(DISPSTAT)` esperando o flush no VBlank e trava no
+    primeiro `WaitForVBlank`). `LZ77` segue o formato real do BIOS (flag byte
+    com 8 itens: literal ou backref `(len-3, disp-1)`), não o formato antigo
+    de bloco único. Durante o sleep
     de `IntrWait`/`VBlankIntrWait`/`Halt` o HLE modela os frames reais do
     dispatcher SWI da BIOS (`swi_vector` 0x140): 16 B em `sp_svc` (fica em
     `0x03007FD0`) e 8 B (`push {r2,lr}`) + 8 B (`push {r4,lr}` do IntrWait)
@@ -114,14 +130,28 @@ escrevia `regs[14]` fora do frame em `ldr lr, [r4]` (base SIO); em Unicorn
 o FireRed com shim morre em `pc=0x80000000`/`UC_ERR_FETCH_UNMAPPED` (ou
 `UC_ERR_WRITE_UNMAPPED` no shim, ao usar o valor carregado como `sp_svc`).
 Com o frame novo (`[13]=LR user via STM^/LDM^`, `[14]=retorno do SWI`) o
-FireRed com shim passa da inicialização RFU e chega ao mesmo ponto do ROM
-sem shim. `tools/emu/gba.py` também foi endurecido para rodar ROMs
-comerciais (timers, DMA, espelhos de ROM, BIOS/ROM read-only); com isso
-Digimon Battle Spirit, Super Mario Advance 2/4, Sonic Advance 2/3, Sonic
-Battle e Pokémon Ruby/Emerald/FireRed rodam 60+ frames no emulador com e sem
-shim (FireRed/Emerald chegam ao mesmo loop de espera de IRQ em ambos).
-`test_arm7tdmi_hazards.py` cobre as restrições de S-bit do ARM7TDMI que o
-Unicorn não modela (ver `shim/README.md`).
+FireRed com shim passa da inicialização RFU (78 traps) e chega ao mesmo ponto
+do ROM sem shim. `tools/emu/gba.py` também foi endurecido para rodar ROMs
+comerciais (timers, DMA, espelhos de ROM/IWRAM, BIOS/ROM read-only, Flash
+128K, RegisterRamReset/LZ77 fiéis); com isso Digimon Battle Spirit, Super
+Mario Advance 2/4, Sonic Advance 2/3, Sonic Battle e Pokémon
+Ruby/Emerald/FireRed rodam 120+ frames no emulador com e sem shim (FireRed
+passa do boot, detecta o Flash e entra na tela de copyright; Emerald/Ruby
+também executam seus traps de RFU e seguem o boot). `test_arm7tdmi_hazards.py`
+cobre as restrições de S-bit do ARM7TDMI que o Unicorn não modela (ver
+`shim/README.md`).
+
+**Risco conhecido de colisão de EWRAM**: o estado+stack do shim ocupam os
+8 KiB do topo da EWRAM (`0x0203E000..0x0203FFFF`). Nesta amostra de ROMs
+comerciais, o Digimon Battle Spirit usa variáveis fixas em `0x0203E000`,
+`0x0203F000` e `0x0203F800`, e o FireRed escreve repetidamente em
+`0x0203F177` (dentro de `RfuState.client.pkts[13]`); Pokémon Mystery Dungeon
+referencia `0x0203F500` (mas ROM de 32 MiB não recebe o shim). Para jogos que
+não usam o wireless isso é inofensivo (o shim não é acionado); em sessões
+wireless desses jogos pode corromper estado/dados. Solução definitiva
+(candidata): mover estado/stack para a cave FCRAM (`0x09F1xxxx`) SE o GBA
+conseguir escrever na região de ROM no open_agb_firm — precisa de ROM de
+probe no hardware; alternativa: reduzir/realocar a área do shim.
 
 ## Rede wireless (RFU sobre o canal KEYCNT) e dois consoles virtuais
 
