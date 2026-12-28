@@ -607,6 +607,17 @@ lógica de rede.
         **133.120 bytes (23:39)**; blob 8.620 bytes; `rfu_probe.gba` não
         mudou (61.088 bytes, 15:05). **Aguardando teste do usuário só com o
         firmware novo (esperado flags=07FF/07FF).**
+      - **TESTE FINAL EM HARDWARE (firmware 23:39, rfu_probe v2) — PASSOU
+        TUDO**: tela `RFU PROBE v2 / flags=07FF/07FF / login=1 ver=1 stat=1
+        cfg=1 / host=1 acc=1 wait=1 stop=1 / disc=1 arm=1 sram=1 /
+        ver=00830117 host=010023D3 / wait=99660128 00000F0F /
+        disc=99660129 0000000F / err=996601EE/1 traps=775 /
+        tr=11223344 st=4D494853 t=2 / tb=45544953 6/3 /
+        sc=0000 sd=11223344 rc=0000 / DONE`; parser: checksum OK e todos os
+        11 checks PASS (`arm=0x87654321`). Resultados em
+        `tools/probe/rfu_probe/RESULTS.md`. **Marco 3a validado em hardware**:
+        trap SWI + tabela de sites na cave FCRAM + modelo SIO virtual + modelo
+        RFU (gpSP) em polling, Thumb e ARM.
       - **Depois do probe 4**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no
@@ -626,17 +637,15 @@ lógica de rede.
 - Marco 6: generalização para a lista de jogos RFU (casos de 32 MiB, EWRAM topo,
   sites não reconhecidos).
 
-Próximo passo prático (aguardando usuário): **teste do probe 4 v2 em hardware
-com o firmware de 23:39**. Copiar `open_agb_firm.firm` (133.120 bytes,
-**23:39** — correção do bit I das transferências ARM halfword/signed) para o
-SD (backup do firmware; `linkChannel=false` recomendado); o `rfu_probe.gba` v2
-(61.088 bytes, 15:05) é o mesmo. Rodar `rfu_probe.gba`; esperado: `RFU PROBE
-v2`, `flags=07FF/07FF`, todos os checks `=1`, `tr=11223344 st=4D494853 t=2`,
-`tb=45544953 6/3`, `DONE`. Pressionar POWER e enviar `rfu_probe.sav` + foto;
-conferir com `py -3 tools/probe/read_rfu_sav.py`. Em seguida: IRQ7/IF7 real +
-tick para modo IRQ/assíncrono, transporte RFU pelo canal KEYCNT, scanner de
-sites em C no ARM11 (com dataflow/CFG) e teste com
-`LinkRawWireless_demo.gba`/jogos.
+Próximo passo: **Marco 3b/4 — IRQ de SIO + rede + scanner em C**. Ordem
+sugerida: (1) IRQ7/IF7 real via SIO dummy + tick periódico (para modo
+IRQ/assíncrono e WAITEVENT com IRQ) e um probe específico; (2) transporte RFU
+pelo canal KEYCNT (`linkChannel`: implementar `rfu_net_send()`/`rfu_net_poll()`
+no shim usando o protocolo `link_proto.h` e tratar os comandos RFU no ARM11 —
+enviar/receber pacotes RFU1 entre instâncias ou harness PC); (3) portar o
+scanner de sites para C no ARM11 com dataflow por CFG (o sweep linear perde
+acessos em cabeçalhos de loop; validar contra `scan_sio.py`); (4) testar com
+`LinkRawWireless_demo.gba` e jogos RFU.
 
 ## 6. Validação em ROMs reais (homebrew, 2026-12-27)
 

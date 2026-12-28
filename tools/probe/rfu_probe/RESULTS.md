@@ -1,0 +1,71 @@
+# Resultados do `rfu_probe` v2 em hardware (Marco 3a — shim RFU no ARM7)
+
+Executado em 2026-12-27 no 3DS via `open_agb_firm` (firmware de 23:39,
+133.120 bytes: shim RFU em `shim/` + `setupRfuShim()` no ARM11), ROM
+`rfu_probe.gba` (61.088 bytes, 15:05, 6 sites Thumb + 3 ARM).
+
+Tela final (foto enviada pelo usuário):
+
+```
+RFU PROBE v2
+flags=07FF/07FF
+login=1 ver=1 stat=1 cfg=1
+host=1 acc=1 wait=1 stop=1
+disc=1 arm=1 sram=1
+ver=00830117 host=010023D3
+wait=99660128 00000F0F
+disc=99660129 0000000F
+err=996601EE/1 traps=775
+tr=11223344 st=4D494853 t=2
+tb=45544953 6/3
+sc=0000 sd=11223344 rc=0000
+DONE
+```
+
+Parser (`py -3 tools/probe/read_rfu_sav.py rfu_probe.sav`):
+
+```
+rfu_probe v2 - flags=0x07FF/0x07FF - checksum: OK
+  [PASS] checksum
+  [PASS] GPIO reset + login (10 passos) + HELLO
+  [PASS] SYSVER (0x12) = 0x00830117
+  [PASS] SYSSTAT (0x13) idle = 0
+  [PASS] SYSCFG (0x17)
+  [PASS] HOST_START (0x19) + SYSSTAT host
+  [PASS] HOST_ACCEPT (0x1a) = 0 clientes
+  [PASS] Wait no host (0x27) -> evento 0x99660128/0F0F/80000000
+  [PASS] HOST_STOP + HOST_ACCEPT -> erro 0x996601EE/codigo 1
+  [PASS] Reset + Wait em IDLE -> evento 0x99660129/0F/80000000
+  [PASS] Acessos ARM ao SIODATA32 (arm_helpers.s)
+  [PASS] SRAM gravada/lida
+```
+
+## Conclusões
+
+- **Trap SWI + tabela de sites em cave na FCRAM validados em hardware**:
+  handler ARM em `0x09F00020` (cave `0x09F00000`), tabela `SITE` em
+  `0x09F08000`, sites Thumb (6 helpers `sio_helpers.s`) e ARM (3 helpers
+  `arm_helpers.s`) patcheados pelo ARM11 (`setupRfuShim`), estado do shim em
+  EWRAM (`0x0203E000`, magic `SHIM`), 775 traps executados.
+- **Modelo SIO virtual + modelo RFU (porte do gpSP) validados em hardware**
+  no fluxo polling (single console): reset GPIO pelo `RCNT`, login de 10
+  passos + HELLO, troca para 2 Mbps, comandos SYSVER/SYSSTAT/SYSCFG,
+  HOST_START/HOST_ACCEPT/HOST_STOP, resposta de erro (`0x996601EE` + código
+  1), eventos de Wait (retransmissão no host `0x99660128` + `0x0F0F` e
+  desconectado `0x99660129` + `0x0F`), todos iguais ao gpSP.
+- **Decodificação das instruções trapadas validada** em Thumb (ldrh/strh,
+  ldr/str word, RMW de SIOCNT/RCNT) e ARM (ldr/str word, ldrh), após corrigir
+  o bit I (bit 22) das transferências ARM halfword/signed (`I=1` = imediato,
+  `I=0` = registrador).
+
+## Limitações da v1 (próximos passos)
+
+- Sem IRQ7/IF7 real (SIO dummy) nem tick periódico: modo IRQ/assíncrono
+  (`transferAsync`, ISR serial) e WAITEVENT com IRQ habilitado ainda não
+  funcionam.
+- Sem tráfego de rede real: `rfu_net_send()`/`rfu_net_poll()` são stubs;
+  filas/funcionamento com peers (canal KEYCNT) ainda não testados.
+- Tabela de sites vem pronta (descritor `OAFLRFU1`); falta o scanner genérico
+  em C no ARM11 (com dataflow por CFG — o scanner linear atual perde acessos
+  SIO em cabeçalhos de loop gerados pelo GCC -O2) e o teste com
+  `LinkRawWireless_demo.gba`/jogos.
