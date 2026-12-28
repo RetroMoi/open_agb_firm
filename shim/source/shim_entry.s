@@ -34,6 +34,10 @@ g_shimHeader:
 .type shimSwiTrap, %function
 shimSwiTrap:
 	push {r0, r1}
+	mrs  r1, cpsr
+	and  r1, r1, #0x1F
+	cmp  r1, #0x12            @ IRQ mode? (slot 0x18 aponta para ca tambem)
+	beq  .Lirq
 	mrs  r1, spsr
 	tst  r1, #0x20            @ caller Thumb?
 	beq  .Larm
@@ -59,6 +63,23 @@ shimSwiTrap:
 	pop  {r0-r12, lr}
 	movs pc, lr               @ return restoring caller CPSR/flags
 
+@ ---------------------------------------------------------------------------
+@ Entrada de IRQ (modo IRQ): chama shimIrqC(); retorno 0 = encaminhar para o
+@ dispatcher de IRQ da BIOS (0x128, IF intacto); 1 = engolir e retornar.
+@ ---------------------------------------------------------------------------
+.Lirq:
+	push {r2-r12, lr}
+	bl   shimIrqC
+	cmp  r0, #0
+	pop  {r2-r12, lr}
+	pop  {r0, r1}             @ POP nao altera flags
+	beq  .Lirq_forward
+	subs pc, lr, #4           @ retorno de IRQ (SPSR_irq -> CPSR)
+.Lirq_forward:
+	ldr  pc, .Lbios_irq
+
 .align 2
 .Lbios_swi:
 	.word 0x00000140
+.Lbios_irq:
+	.word 0x00000128

@@ -36,10 +36,33 @@ typedef struct
 	u32 ticks;
 	u32 trapCount;
 	u8  vcountValid;
-	u8  pad[3];
+	u8  irqMode;       // 0 = nenhum, 1 = one-shot (IRQ de jogo), 2 = tick em voo
+	u8  forwardOnTick; // tick em voo deve ser encaminhado ao jogo
+	u8  pad[1];
 } SioState;
 
 #define SIO ((SioState*)SHIM_STATE_BASE)
+
+// Real SIO block, used only as an IRQ/timer generator (never for data).
+#ifdef SHIM_HOST_TEST
+static u32 g_hSiodata32;
+static u16 g_hSiocnt, g_hSiodata8, g_hRcnt, g_hIe, g_hIf, g_hIme;
+#define REG_SIODATA32_R (g_hSiodata32)
+#define REG_SIOCNT_R    (g_hSiocnt)
+#define REG_SIODATA8_R  (g_hSiodata8)
+#define REG_RCNT_R      (g_hRcnt)
+#define REG_IE_R        (g_hIe)
+#define REG_IF_R        (g_hIf)
+#define REG_IME_R       (g_hIme)
+#else
+#define REG_SIODATA32_R (*(volatile u32*)0x04000120u)
+#define REG_SIOCNT_R    (*(volatile u16*)0x04000128u)
+#define REG_SIODATA8_R  (*(volatile u16*)0x0400012Au)
+#define REG_RCNT_R      (*(volatile u16*)0x04000134u)
+#define REG_IE_R        (*(volatile u16*)0x04000200u)
+#define REG_IF_R        (*(volatile u16*)0x04000202u)
+#define REG_IME_R       (*(volatile u16*)0x04000208u)
+#endif
 
 // Provided by the platform (channel stub / host harness).
 __attribute__((weak)) void rfu_net_send(u16 client_id, const void *buf, unsigned len)
@@ -135,6 +158,84 @@ static u32 getSerialMode(u16 siocnt, u16 rcnt)
 	return SERIAL_MODE_NORMAL;
 }
 
+void shim_sio_update_time(void);
+static void sioPostAccess(void);
+
+static void realSioArm(u16 cfg)
+{
+	REG_RCNT_R = 0;    // normal mode
+	REG_SIOCNT_R = 0;  // stop anything pending
+	if(cfg & 0x1000u) REG_SIODATA32_R = 0x80000000u;
+	else              REG_SIODATA8_R = 0xFFu;
+	REG_SIOCNT_R = cfg;
+}
+
+// Arms a short real SIO IRQ (8-bit, 2 MHz, ~67 cycles) so IF7 is raised for
+// the game (master transfer completion / event word delivered).
+static void requestGameIrq(void)
+{
+	if(SIO->magic != SHIM_STATE_MAGIC) return;
+	if(SIO->irqMode == 0u && !SIO->forwardOnTick)
+	{
+		realSioArm(0x4083u); // IRQ | start | 2MHz | internal clock, 8-bit
+		SIO->irqMode = 1u;
+	}
+	else if(SIO->irqMode == 2u)
+	{
+		SIO->forwardOnTick = 1u; // the tick in flight will forward IF7 to the game
+	}
+}
+
+static void updateTickState(void)
+{
+	if(SIO->magic != SHIM_STATE_MAGIC) return;
+	const bool waiting = rfu_is_waiting();
+	const u16 sc = SIO->siocnt;
+	const bool want = waiting && (sc & 0x4000u) && !(sc & 0x0001u) &&
+	                  (REG_IME_R & 1u) && (REG_IE_R & 0x0080u);
+	if(want)
+	{
+		if(SIO->irqMode == 0u && !SIO->forwardOnTick)
+		{
+			realSioArm(0x5081u); // IRQ | 32-bit | 256kHz | internal clock (~125 us)
+			SIO->irqMode = 2u;
+		}
+	}
+}
+
+// Called from the IRQ vector hook (IRQ mode). Returns 0 to forward the IRQ to
+// the BIOS dispatcher (0x128) or 1 to consume it internally (tick).
+u32 shim_sio_irq_handler(void)
+{
+	if(SIO->magic != SHIM_STATE_MAGIC) return 0u;
+	if((REG_IF_R & 0x0080u) == 0u) return 0u; // not a serial IRQ
+	if(SIO->irqMode == 2u)
+	{
+		SIO->irqMode = 0u;
+		if(SIO->forwardOnTick)
+		{
+			SIO->forwardOnTick = 0u;
+			return 0u; // forward IF7 to the game
+		}
+		REG_IF_R = 0x0080u; // clear the tick IF7 (write 1 to clear)
+		shim_sio_update_time();
+		sioPostAccess();
+		updateTickState();
+		return 1u; // swallow
+	}
+	if(SIO->irqMode == 1u)
+	{
+		SIO->irqMode = 0u;
+		return 0u; // forward one-shot IF7 to the game
+	}
+	if(SIO->forwardOnTick)
+	{
+		SIO->forwardOnTick = 0u;
+		return 0u;
+	}
+	return 0u;
+}
+
 // Advances the RFU model timers using VCOUNT as a wall-clock source.
 void shim_sio_update_time(void)
 {
@@ -168,12 +269,13 @@ void shim_sio_update_time(void)
 	if (frames)
 		rfu_frame_update();
 
-	rfu_update(cycles);
+	if (rfu_update(cycles)) requestGameIrq();
 }
 
 static void sioPostAccess(void)
 {
-	rfu_update(0);
+	if (rfu_update(0)) requestGameIrq();
+	updateTickState();
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +296,7 @@ static void writeSiocnt(u16 value)
 			SIO->siodata32 = rfu_transfer(SIO->siodata32);
 			// Immediate completion: clear start, set SI (bit 2) ready.
 			newval = (u16)((newval & ~0x0080u) | 0x0004u);
+			if(newval & 0x4000u) requestGameIrq(); // IF7 real para o jogo
 		}
 
 		// RFU SI/SO ack logic (same as gpSP serial.c).

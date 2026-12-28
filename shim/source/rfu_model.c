@@ -312,6 +312,11 @@ static void rfu_net_send_data(u16 client_id, u32 ptype, u32 h, const u32 *pload,
 	rfu_send(client_id, pkt.header, 104);
 }
 
+bool rfu_is_waiting(void)
+{
+	return rfu_comstate == RFU_COMSTATE_WAITEVENT || rfu_comstate == RFU_COMSTATE_WAITRESP;
+}
+
 void rfu_reset(void)
 {
 	rfu_prev_data = 0;

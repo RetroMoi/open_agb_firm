@@ -736,6 +736,37 @@ lógica de rede.
       - **Depois**: transporte RFU pelo canal KEYCNT (`rfu_net_send/poll`) e
         testes com dois 3DS/PC harness; ROMs >16 MiB (outra cave); otimizar
         scanner no boot.
+      - **IRQ7/IF7 real + tick implementado (28/12 00:37, aguardando teste
+        em hardware)**: `libn3ds` `LGY_setGbaSwiHook` agora também escreve
+        `a7_vector[6] = 0xE51FF004` (`ldr pc,[pc,#-4]` → slot 0x1C = mesmo
+        handler do SWI). `shim_entry.s`: `shimSwiTrap` checa `CPSR & 0x1F`:
+        modo IRQ (0x12) → `.Lirq` (push r2-r12,lr; `bl shimIrqC`; retorno
+        0 → restaura e `ldr pc, =0x128`; 1 → restaura e
+        `subs pc, lr, #4`). `shim_main.c: shimIrqC()` →
+        `shim_sio_irq_handler()`; `rfu_model: rfu_is_waiting()`. Em
+        `sio_model.c`: `SioState` ganhou `irqMode` (0/1 one-shot/2 tick) e
+        `forwardOnTick`; bloco SIO real usado como gerador de IRQ
+        (`realSioArm`: RCNT=0, SIOCNT=0, data dummy; one-shot rápido
+        `0x4083` = 8-bit 2MHz + IRQ + start ~67 ciclos; tick `0x5081` =
+        32-bit 256kHz ~125 µs). `requestGameIrq()` (após transferência
+        master com bit14 em `writeSiocnt`, e quando `rfu_update()` retorna
+        IRQ em `shim_sio_update_time`/`sioPostAccess`): se nada em voo arma
+        one-shot (irqMode=1); se tick em voo marca `forwardOnTick`.
+        `updateTickState()` (chamado no fim de `sioPostAccess`): se
+        `rfu_is_waiting()` && SIOCNT virtual bit14 && slave (bit0=0) &&
+        IME&1 && IE&0x80 reais → arma tick (irqMode=2). Handler IRQ:
+        se IF7 real não setado → forward (outros IRQs); se irqMode==2:
+        se forwardOnTick → forward; senão limpa IF (`REG_IF=0x80`), avança
+        tempo (`shim_sio_update_time`+`sioPostAccess`), reavalia tick e
+        engole (retorna 1); se irqMode==1 → zera e forward (IF7 fica para o
+        jogo). Host tests (v1/v2 tabela) continuam passando; firmware
+        **141.312 bytes (00:37)**; blob 9.708 bytes. **Testar**: (a)
+        regressão `rfu_probe_clean.gba` (VBlank IRQ encaminhado) →
+        `flags=07FF/07FF`; (b) `LinkRawWireless_demo.gba`: START →
+        AUTHENTICATED; menu A → `0x25 (SendDataAndWait)` → escolher dados →
+        modo **async** → ver log (deve completar via IRQ7 sem travar;
+        opcional: 0x19 StartHost antes para ficar host). Se o probe clean
+        travar/regredir, o encaminhamento de IRQ do `.Lirq` precisa ajuste.
       - **Depois**: IRQ7/IF7 real (SIO dummy) e tick para modo
         IRQ/assíncrono; transporte RFU via canal KEYCNT (usar
         `rfu_net_send`/`rfu_net_poll`); portar scanner de sites para C no

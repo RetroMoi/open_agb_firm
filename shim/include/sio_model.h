@@ -20,3 +20,7 @@ uint16_t shim_sio_hw_get_siocnt(void);
 void     shim_sio_hw_set_siocnt(uint16_t val);
 void     shim_sio_hw_set_siodata32(uint32_t val);
 uint32_t shim_get_ticks(void);
+
+// IRQ hook entry: returns 0 to forward to the BIOS IRQ dispatcher (0x128) or
+// 1 when the IRQ was consumed internally (periodic tick).
+uint32_t shim_sio_irq_handler(void);

@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include "shim_config.h"
 
+bool rfu_is_waiting(void);
 void rfu_reset(void);
 u32  rfu_transfer(u32 sent_value);
 void rfu_frame_update(void);

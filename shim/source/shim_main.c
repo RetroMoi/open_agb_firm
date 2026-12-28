@@ -24,3 +24,10 @@ void shimTrapC(u32 *frame, u32 spsr)
 
 	shim_sio_site(imm, frame, spsr);
 }
+
+// Called from the IRQ entry (IRQ mode): 0 = forward to BIOS IRQ dispatcher,
+// 1 = IRQ was consumed internally (tick) and the handler should return.
+u32 shimIrqC(void)
+{
+	return shim_sio_irq_handler();
+}
