@@ -49,11 +49,14 @@ KEYS = {
 
 class DemoSession:
     def __init__(self, rom_path=DEFAULT_DEMO_ROM, shim_bin=shim_install.DEFAULT_SHIM_BIN,
-                 scan_host=shim_install.DEFAULT_SCAN_HOST, boot_frames=4, link=None):
+                 scan_host=shim_install.DEFAULT_SCAN_HOST, boot_frames=4, link=None,
+                 prepare=None):
         self.image, self.meta = shim_install.build_install_image(
             rom_path, shim_bin_path=shim_bin, scan_host=scan_host)
         self.link = link
         self.g = gba.Gba(self.image, self.meta['handler_addr'], link=link)
+        if prepare is not None:
+            prepare(self.g)
         self.last_cmd_index = 0
         self.g.run_frames(boot_frames)
 

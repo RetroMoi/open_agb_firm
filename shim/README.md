@@ -6,8 +6,12 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
 
 - **Entrada SWI** (`source/shim_entry.s`, ARM em `0x09F00020`):
   - `imm < 0x80`: chamada de BIOS → salta para `0x140` sem tocar regs/LR/SPSR.
-  - `imm >= 0x80`: site de trap (`idx = imm & 0x7F`); salva `r0-r12` e chama
-    `shimTrapC(imm, frame, spsr)`; restaura e retorna com `movs pc, lr`.
+  - `imm >= 0x80`: site de trap; salva `r0-r12` e chama
+    `shimTrapC(imm, frame, spsr)` (que extrai a classe/original da tabela);
+    restaura e retorna com `movs pc, lr`.
+  - A entrada de IRQ (`.Lirq`) chama `shimIrqC()`; retorno 0 encaminha para o
+    dispatcher da BIOS (`0x128`), 1 engole o tick. O handler C também entrega
+    IF7 one-shot e mantém o relógio/rede RFU vivos em IRQs normais.
 - **Modelo SIO virtual** (`source/sio_model.c`):
   - Shadow de `SIODATA32` (0x120), `SIOCNT` (0x128), `SIODATA8` (0x12A),
     `RCNT` (0x134); reads/writes word/half/byte.
@@ -20,15 +24,20 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   - Tempo via leitura de `VCOUNT` (0x04000006) a cada trap: acumula linhas
     (~1232 ciclos) → `rfu_update(cycles)`; detecção de wrap = 1 frame →
     `rfu_frame_update()`.
-  - WAITEVENT/WAITRESP (clock invertido / escravidão) entregue por polling:
-    quando o jogo está em modo slave (SIOCNT bit0=0) e arma o bit start, o
-    `rfu_update` do trap escreve `SIODATA32` da resposta virtual e limpa o
-    start. (IRQ7/IF7 e modo assíncrono por IRQ ainda não implementados.)
+  - WAITEVENT/WAITRESP (clock invertido / escravidão) entregue por IRQ real:
+    `requestGameIrq()` arma um transfer curto do bloco SIO real (IF7) e
+    `updateTickState()` arma um tick de ~125 µs enquanto o jogo espera em modo
+    slave (sem exigir IME dentro do ISR; exige start bit). O handler de IRQ
+    encaminha IF7 ao jogo ou engole o tick e avança o modelo
+    (`shim_sio_update_time` + `sioPostAccess`).
 - **Modelo RFU** (`source/rfu_model.c`): porte do `rfu.c` do gpSP (GPLv2+),
   sem link_bus/netplay/savestate; login, todos os comandos 0x10..0x3d,
   filas de host/cliente (16 pacotes), broadcasts, eventos de Wait.
-  Rede via hooks `rfu_net_send()`/`rfu_net_poll()` (stubs fracos por ora;
-  depois canal KEYCNT).
+  Rede via `source/rfu_net.c` (`rfu_net_send/poll` sobre `source/gba/link7.c`
+  e os comandos `LINK_CMD_RFU_SEND/POLL` do canal KEYCNT; estado em
+  `SHIM_NET_STATE_OFFSET=0x1500`, handshake `INFO`, throttle de poll ~2 ms e
+  backoff de 0,5 s sem canal). `rfu_process_command()` chama `rfu_net_poll()`
+  no início e o handler de IRQ comum também mantém a rede viva.
 - **Estado mutável**: tudo em EWRAM, base `0x0203E000` (6 KiB de estado:
   `SioState` em `+0x000`, `RfuState` em `+0x100`), inicializado
   preguiçosamente pelo magic `"SHIM"` (re-inicializa se algum
@@ -39,9 +48,14 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   SVC do GBA (só 64 B) e a pilha IRQ ativa (frame do BIOS + dispatcher do
   jogo) nunca são sobrescritas por traps executados dentro de ISRs. O blob
   não tem `.data`/`.bss` (o Makefile falha se aparecer algum).
-- **Cave**: blob em `0x09F00000` (máx 0x8000 bytes; atual ~8,6 KiB), tabela
-  de sites em `0x09F08000` (`ShimSiteTable`: magic `SITE`, version 1,
-  countThumb, countArm, thumb[128], arm[128]; cada site = `origInstr, addr`).
+- **Cave**: blob em `0x09F00000` (máx 0x8000 bytes; atual ~13 KiB), tabela
+  de sites em `0x09F08000`. O firmware gera **v3 (class-indexed)**: header
+  `SITE` version=3, countThumb, countArm; `u16 thumbOrig[128]` em `+0x10` e
+  `u32 armOrig[countArm]` em `+0x110`. Cada instrução original única vira uma
+  classe codificada no próprio opcode SWI (Thumb `0xDF00|(0x80+class)`, até
+  128 classes; ARM `(cond|0x0F000000|0x00800000|class)`); assim não há lookup
+  por endereço em runtime e código copiado para IWRAM/EWRAM continua trapando.
+  ROMs com >128 classes Thumb usam fallback v2 (tabela por endereço).
 - **Descritor no ROM** (probes): `"OAFL"(0x4C46414F) "RFU1"(0x31554652)
   tableAddr countThumb countArm` (little-endian, buscado em palavras pelo
   firmware). O firmware copia o blob e a tabela para a cave, patcheia cada

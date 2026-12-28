@@ -215,9 +215,11 @@ class Gba:
         self.keys = 0
         self.keycnt = 0
 
-        # I/O register shadow (truth for reads; mapped IO memory is refreshed
-        # on every read hook). 4 KiB mapped window, registers 0..0x3FF.
+        # I/O register shadow. 4 KiB mapped window, registers 0..0x3FF.
+        # Dynamic registers are pushed into mapped memory by _sync_io_mapped()
+        # whenever _io_dirty is set (see _hook_block / _hook_io_write).
         self.io = bytearray(0x400)
+        self._io_dirty = True
 
         # Real SIO block (normal mode timer used by the shim as IRQ timer).
         self.sio_data32 = 0
@@ -226,11 +228,12 @@ class Gba:
         self.sio_rcnt = 0
         self.sio_deadline = None
 
-        # Timers (basic model; see _timer_snapshot).
+        # Timers 0-3 (event-driven model; see _tm_write_ctrl/_timer_value).
         self.tm_reload = [0, 0, 0, 0]
         self.tm_ctrl = [0, 0, 0, 0]
-        self.tm_start_cycle = [0, 0, 0, 0]
-        self.tm_overflow = [0, 0, 0, 0]
+        self.tm_value = [0, 0, 0, 0]
+        self.tm_sync_cycle = [0, 0, 0, 0]
+        self.tm_next_overflow = [None, None, None, None]
 
         # DMA regs (basic immediate mode).
         self.dma_sad = [0, 0, 0, 0]
@@ -250,6 +253,7 @@ class Gba:
 
         # Sync IFBIOS/IRQ-vector alias page with IWRAM.
         self._sync_bios_page()
+        self._sync_io_mapped()
 
     # ------------------------------------------------------------------
     # Hooks
@@ -260,8 +264,14 @@ class Gba:
         uc.hook_add(UC_HOOK_INTR, self._hook_intr)
         uc.hook_add(UC_HOOK_CODE, self._hook_swi140,
                     begin=BIOS_SWI_DISPATCH, end=BIOS_SWI_DISPATCH)
-        uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, self._hook_io,
+        # I/O: writes go through the hook; reads are served from mapped
+        # memory kept in sync by _sync_io_mapped() (called lazily when dirty),
+        # so hot polling loops (VCOUNT/KEYINPUT) cost no Python callbacks.
+        uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_io_write,
                     begin=IO_BASE, end=IO_BASE + IO_SIZE - 1)
+        # Timer counters are the only dynamic registers synced on read.
+        uc.hook_add(UC_HOOK_MEM_READ, self._hook_io_read_timers,
+                    begin=IO_BASE + 0x100, end=IO_BASE + 0x10F)
         uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_alias_write,
                     begin=0x03FFFFF8, end=0x03FFFFFF)
         uc.hook_add(UC_HOOK_MEM_WRITE, self._hook_iwram_biosram_write,
@@ -316,6 +326,7 @@ class Gba:
     # ------------------------------------------------------------------
     def _raise_if(self, bits):
         self.if_ = (self.if_ | bits) & 0x3FFF
+        self._io_dirty = True
 
     def _can_deliver_irq(self):
         if (self.ie & self.if_ & 0x3FFF) == 0 or not (self.ime & 1):
@@ -338,10 +349,12 @@ class Gba:
     def _sio_complete(self):
         self.sio_deadline = None
         self.sio_siocnt &= ~0x0080
+        self._io_dirty = True
         if self.sio_siocnt & 0x4000:
             self._raise_if(0x0080)
 
     def _advance_line(self):
+        self._io_dirty = True
         self.line += 1
         if self.line >= LINES_PER_FRAME:
             self.line = 0
@@ -364,7 +377,43 @@ class Gba:
         nxt = self._next_line_cycle
         if self.sio_deadline is not None and self.sio_deadline < nxt:
             nxt = self.sio_deadline
+        for d in self.tm_next_overflow:
+            if d is not None and d < nxt:
+                nxt = d
         return nxt
+
+    def _tm_process_overflow(self, ch):
+        """Process one overflow event of timer `ch` at self.cycles."""
+        ctrl = self.tm_ctrl[ch]
+        if not (ctrl & 0x80):
+            self.tm_next_overflow[ch] = None
+            return
+        if ctrl & 0x04:
+            # Cascade timer: overflow driven by previous timer.
+            self.tm_next_overflow[ch] = None
+            return
+        self.tm_value[ch] = self.tm_reload[ch]
+        self.tm_sync_cycle[ch] = self.cycles
+        if ctrl & 0x40:
+            self._raise_if(1 << (3 + ch))
+        ticks = 0x10000 - self.tm_reload[ch]
+        if ticks == 0:
+            ticks = 0x10000
+        self.tm_next_overflow[ch] = self.cycles + ticks * self._tm_prescaler(ch)
+        # Cascade into the next timer if it is enabled in cascade mode.
+        if ch < 3 and (self.tm_ctrl[ch + 1] & 0x84) == 0x84:
+            self._tm_cascade_inc(ch + 1)
+
+    def _tm_cascade_inc(self, ch):
+        v = (self.tm_value[ch] + 1) & 0xFFFF
+        if v == 0:
+            self.tm_value[ch] = self.tm_reload[ch]
+            if self.tm_ctrl[ch] & 0x40:
+                self._raise_if(1 << (3 + ch))
+            if ch < 3 and (self.tm_ctrl[ch + 1] & 0x84) == 0x84:
+                self._tm_cascade_inc(ch + 1)
+        else:
+            self.tm_value[ch] = v
 
     def _advance(self, n):
         target = self.cycles + n
@@ -373,6 +422,16 @@ class Gba:
             if nxt > target:
                 break
             self.cycles = nxt
+            while True:
+                # Process any timer overflow scheduled at this exact cycle.
+                did = False
+                for ch in range(4):
+                    d = self.tm_next_overflow[ch]
+                    if d is not None and d <= self.cycles:
+                        self._tm_process_overflow(ch)
+                        did = True
+                if not did:
+                    break
             if self.sio_deadline is not None and self.sio_deadline <= self.cycles:
                 self._sio_complete()
             if self._next_line_cycle <= self.cycles:
@@ -400,33 +459,26 @@ class Gba:
     # ------------------------------------------------------------------
     # Instruction block hook
     # ------------------------------------------------------------------
-    def _block_cost(self, addr, size):
-        uc = self.uc
-        cpsr = uc.reg_read(UC_ARM_REG_CPSR)
-        thumb = bool(cpsr & 0x20)
-        key = (addr, size, thumb)
-        cost = self._block_cost_cache.get(key)
-        if cost is not None:
-            return cost
-        if thumb:
-            n = max(1, size // 2)
-        else:
-            n = max(1, size // 4)
-        cost = n  # 1 cycle per instruction approximation
-        if len(self._block_cost_cache) < 200000:
-            self._block_cost_cache[key] = cost
-        return cost
-
     def _hook_block(self, uc, addr, size, ud):
         self.block_count += 1
+        if self._io_dirty:
+            self._sync_io_mapped()
         if self.link is not None and self.cycles >= self._next_link_tick:
             self._next_link_tick = self.cycles + 2048
             self.link.tick(self.cycles, self.keycnt)
+            self._io_dirty = True
         if self.sleep is not None and addr == self.sleep['pc']:
             self._handle_sleep_at_pc(addr)
             return
 
-        self._advance(self._block_cost(addr, size))
+        cost = self._block_cost_cache.get(addr)
+        if cost is None:
+            cpsr = uc.reg_read(UC_ARM_REG_CPSR)
+            n = max(1, size // (2 if (cpsr & 0x20) else 4))
+            if len(self._block_cost_cache) < 300000:
+                self._block_cost_cache[addr] = n
+            cost = n
+        self._advance(cost)
 
         if self._stop_cycle is not None and self.cycles >= self._stop_cycle:
             uc.emu_stop()
@@ -642,6 +694,8 @@ class Gba:
             self.line = 0
             for off in range(0x000, 0x060, 2):
                 self._set16(off, 0)
+        self._io_dirty = True
+        self._sync_io_mapped()
 
     def _bios_div(self, uc, num, den):
         num &= 0xFFFFFFFF
@@ -725,23 +779,43 @@ class Gba:
                 remaining -= n
 
     def _bios_bitunpack(self, uc, src, dst, info):
-        src_info = struct.unpack('<HH', bytes(uc.mem_read(info, 4)))
-        src_width, dst_width = src_info[0] & 0xFF, (src_info[0] >> 8) & 0xFF
-        data_offset = src_info[1] & 0x8000
-        src_len = struct.unpack('<I', bytes(uc.mem_read(info + 4, 4)))[0]
+        # UnPack info (GBATEK): u16 srcLenBytes, u8 srcWidth, u8 dstWidth,
+        # u32 dataOffset (bit31 = zero data flag).
+        hdr = bytes(uc.mem_read(info, 8))
+        src_len = hdr[0] | (hdr[1] << 8)
+        src_width = hdr[2]
+        dst_width = hdr[3]
+        bias = struct.unpack_from('<I', hdr, 4)[0]
+        if src_width not in (1, 2, 4, 8) or dst_width not in (1, 2, 4, 8, 16, 32):
+            return
+        data = bytes(uc.mem_read(src, src_len))
         out = bytearray()
-        if src_width == 1 and dst_width in (2, 4, 8):
-            total = src_len * 8
-            for i in range(total):
-                bit = (uc.mem_read(src + (i >> 3), 1)[0] >> (7 - (i & 7))) & 1
-                if dst_width == 2:
-                    out.append(bit * 3)
-                elif dst_width == 4:
-                    out.append(bit * 0xF)
-                else:
-                    out.append(bit * 0xFF)
-        else:
-            raise RuntimeError('BitUnPack widths %d->%d unsupported' % (src_width, dst_width))
+        acc = 0
+        bits_set = 0
+        pos = 0
+        detail = 0
+        total_bits = src_len * 8
+        # Read source units LSB-first from the byte stream.
+        while pos + src_width <= total_bits:
+            byte_i = pos >> 3
+            bit_i = pos & 7
+            # extract src_width bits (may span two bytes)
+            v = int.from_bytes(data[byte_i:byte_i + 2], 'little') >> bit_i
+            unit = v & ((1 << src_width) - 1)
+            pos += src_width
+            if unit or (bias & 0x80000000):
+                unit = (unit + (bias & 0x7FFFFFFF)) & 0xFFFFFFFF
+                unit &= (1 << dst_width) - 1
+            acc |= unit << bits_set
+            bits_set += dst_width
+            while bits_set >= 8:
+                out.append(acc & 0xFF)
+                acc >>= 8
+                bits_set -= 8
+        if bits_set:
+            out.append(acc & 0xFF)
+        while len(out) & 3:
+            out.append(0)
         uc.mem_write(dst, bytes(out))
 
     def _bios_lz77(self, uc, src, dst):
@@ -833,39 +907,39 @@ class Gba:
             v |= 0x0004
         return v
 
-    def _hook_io(self, uc, access, addr, size, value, ud):
+    def _hook_io_write(self, uc, access, addr, size, value, ud):
         off = (addr - IO_BASE) & 0x3FF
-        if access == UC_MEM_WRITE:
-            self._io_write(off, size, value)
-        else:
-            self._io_sync_read(addr, off, size)
+        self._io_write(off, size, value)
+        # The CPU's raw store lands in mapped memory after this hook; mark
+        # dirty so _sync_io_mapped() restores canonical values next block.
+        self._io_dirty = True
 
-    def _io_sync_read(self, addr, off, size):
-        buf = bytearray(self.io[off:off + size])
-        def overlay(reg_off, reg_bytes):
-            for i, b in enumerate(reg_bytes):
-                pos = reg_off - off + i
-                if 0 <= pos < size:
-                    buf[pos] = b
-        if off <= 0x005 and off + size > 0x004:
-            overlay(0x004, struct.pack('<H', self._dispstat_value()))
-        if off <= 0x007 and off + size > 0x006:
-            overlay(0x006, struct.pack('<H', self.line))
-        if off <= 0x12B and off + size > 0x128:
-            overlay(0x128, struct.pack('<H', self.sio_siocnt & 0xFFFF))
-        if off <= 0x131 and off + size > 0x130:
-            keys_val = 0x3FF & ~self.keys
-            if self.link is not None and self.link.active:
-                keys_val = self.link.out & 0x3FF
-            overlay(0x130, struct.pack('<H', keys_val))
-        if off <= 0x203 and off + size > 0x202:
-            overlay(0x202, struct.pack('<H', self.if_ & 0xFFFF))
-        # Timer counters (dynamic).
+    def _hook_io_read_timers(self, uc, access, addr, size, value, ud):
+        # Sync the current timer counter values before the read executes.
         for ch in range(4):
             toff = 0x100 + ch * 4
-            if off <= toff + 1 and off + size > toff:
-                overlay(toff, struct.pack('<H', self._timer_value(ch)))
-        self.uc.mem_write(addr, bytes(buf))
+            if addr <= toff + 1 and addr + size > toff:
+                v = self._timer_value(ch)
+                uc.mem_write(IO_BASE + toff, struct.pack('<H', v & 0xFFFF))
+
+    def _sync_io_mapped(self):
+        """Push canonical dynamic register values into mapped I/O memory."""
+        uc = self.uc
+        keys = 0x3FF & ~self.keys
+        if self.link is not None and self.link.active:
+            keys = self.link.out & 0x3FF
+        uc.mem_write(IO_BASE + 0x004, struct.pack('<H', self._dispstat_value()))
+        uc.mem_write(IO_BASE + 0x006, struct.pack('<H', self.line))
+        uc.mem_write(IO_BASE + 0x120, struct.pack('<I', self.sio_data32 & 0xFFFFFFFF))
+        uc.mem_write(IO_BASE + 0x128, struct.pack('<H', self.sio_siocnt & 0xFFFF))
+        uc.mem_write(IO_BASE + 0x12A, struct.pack('<H', self.sio_data8 & 0xFFFF))
+        uc.mem_write(IO_BASE + 0x130, struct.pack('<H', keys))
+        uc.mem_write(IO_BASE + 0x132, struct.pack('<H', self.keycnt & 0xFFFF))
+        uc.mem_write(IO_BASE + 0x134, struct.pack('<H', self.sio_rcnt & 0xFFFF))
+        uc.mem_write(IO_BASE + 0x200, struct.pack('<H', self.ie & 0xFFFF))
+        uc.mem_write(IO_BASE + 0x202, struct.pack('<H', self.if_ & 0xFFFF))
+        uc.mem_write(IO_BASE + 0x208, struct.pack('<H', self.ime & 1))
+        self._io_dirty = False
 
     def _io_write(self, off, size, value):
         off &= 0x3FF
@@ -941,8 +1015,7 @@ class Gba:
             return
         if 0x100 <= off <= 0x10E and (off & 3) == 0:
             ch = (off - 0x100) // 4
-            self.tm_reload[ch] = val
-            self._set16(off, val)
+            self._tm_write_reload(ch, val)
             return
         if 0x100 <= off <= 0x10E and (off & 3) == 2:
             ch = (off - 0x100) // 4
@@ -955,24 +1028,68 @@ class Gba:
         # Default: raw value already stored in self.io (except canonical ones).
         return
 
+    def _tm_prescaler(self, ch):
+        return 1 << (0, 6, 8, 10)[self.tm_ctrl[ch] & 3]
+
+    def _tm_sync(self, ch):
+        """Advance the timer's counter value to the current cycle."""
+        ctrl = self.tm_ctrl[ch]
+        if (ctrl & 0x80) and not (ctrl & 0x04):
+            elapsed = self.cycles - self.tm_sync_cycle[ch]
+            if elapsed > 0:
+                period = self._tm_prescaler(ch)
+                ticks = elapsed // period
+                if ticks:
+                    self.tm_value[ch] = (self.tm_value[ch] + ticks) & 0xFFFF
+                    self.tm_sync_cycle[ch] += ticks * period
+
+    def _tm_write_reload(self, ch, val):
+        val &= 0xFFFF
+        self.tm_reload[ch] = val
+        # Writing the reload value also loads the counter when stopped (and
+        # when in cascade mode the counter only reloads on overflow; keep the
+        # simple documented behaviour: not running -> counter = reload).
+        if not (self.tm_ctrl[ch] & 0x80):
+            self.tm_value[ch] = val
+
     def _tm_write_ctrl(self, ch, val):
-        enable = bool(val & 0x0080)
+        val &= 0xFFFF
+        old = self.tm_ctrl[ch]
+        was_on = bool(old & 0x80)
+        now_on = bool(val & 0x80)
+        if was_on and not (old & 0x04):
+            self._tm_sync(ch)
         self.tm_ctrl[ch] = val
-        self._set16(0x100 + ch * 4 + 2, val)
-        if enable and not (val & 0x0004):
-            self.tm_start_cycle[ch] = self.cycles
-            self.tm_overflow[ch] = 0
+        if now_on:
+            if not was_on:
+                # Start: counter reloaded, schedule first overflow.
+                self.tm_value[ch] = self.tm_reload[ch]
+                self.tm_sync_cycle[ch] = self.cycles
+                if not (val & 0x04):
+                    ticks = 0x10000 - self.tm_reload[ch]
+                    if ticks == 0:
+                        ticks = 0x10000
+                    self.tm_next_overflow[ch] = self.cycles + ticks * self._tm_prescaler(ch)
+                else:
+                    self.tm_next_overflow[ch] = None
+            elif not (val & 0x04):
+                # Already running, control bits changed (e.g. prescaler):
+                # reschedule the next overflow from the current counter.
+                ticks = 0x10000 - self.tm_value[ch]
+                if ticks == 0:
+                    ticks = 0x10000
+                # Remaining cycles of the current prescaler period are small
+                # enough to ignore; resync at current cycle.
+                self.tm_sync_cycle[ch] = self.cycles
+                self.tm_next_overflow[ch] = self.cycles + ticks * self._tm_prescaler(ch)
+            else:
+                self.tm_next_overflow[ch] = None
+        else:
+            self.tm_next_overflow[ch] = None
 
     def _timer_value(self, ch):
-        ctrl = self.tm_ctrl[ch]
-        if not (ctrl & 0x0080):
-            return self.tm_reload[ch]
-        if ctrl & 0x0004:  # cascade
-            return self.tm_reload[ch]
-        shifts = (0, 6, 8, 10)
-        presc = 1 << shifts[ctrl & 3]
-        elapsed = (self.cycles - self.tm_start_cycle[ch]) // presc
-        return (self.tm_reload[ch] + elapsed) & 0xFFFF
+        self._tm_sync(ch)
+        return self.tm_value[ch]
 
     # -------------------------- DMA -----------------------------------
     def _dma_write16(self, off, val):
@@ -1070,6 +1187,7 @@ class Gba:
 
     def set_keys(self, keys_mask):
         self.keys = keys_mask & 0x3FF
+        self._io_dirty = True
 
     def run_cycles(self, cycles):
         """Run the CPU for at least `cycles` emulated cycles (stops at the

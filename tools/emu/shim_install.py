@@ -25,7 +25,9 @@ SHIM_BLOB_MAX = 0x00008000
 SHIM_TABLE_BASE = 0x09F08000
 SHIM_SITE_TABLE_MAGIC = 0x45544953  # 'SITE'
 SHIM_SITE_TABLE_VERSION2 = 2
+SHIM_SITE_TABLE_VERSION3 = 3
 SHIM_SWIT_BASE = 0x80
+SHIM_V3_MAX_THUMB = 128
 
 DEFAULT_SHIM_BIN = os.path.join(os.path.dirname(__file__), '..', '..', 'shim', 'shim.bin')
 DEFAULT_SCAN_HOST = os.path.join(os.path.dirname(__file__), '..', 'sio_trap', 'scan_c_host')
@@ -105,29 +107,71 @@ def build_install_image(rom_path: str, shim_bin_path: str = DEFAULT_SHIM_BIN,
     arm_sites = sorted([(a, raw & 0xFFFFFFFF) for (m, a, raw) in sites if m == 'arm'],
                        key=lambda t: t[0])
 
+    # Preferred v3 table: class-indexed traps (unique original instruction
+    # per class). Thumb classes are limited to 128 (SWI imm 0x80..0xFF);
+    # fall back to the address-keyed v2 table if a ROM exceeds that.
+    thumb_orig = []
+    thumb_cls = {}
+    arm_orig = []
+    arm_cls = {}
+    v3ok = True
+    for _addr, raw in thumb_sites:
+        if raw not in thumb_cls:
+            if len(thumb_orig) >= SHIM_V3_MAX_THUMB:
+                v3ok = False
+                break
+            thumb_cls[raw] = len(thumb_orig)
+            thumb_orig.append(raw)
+    if v3ok:
+        for _addr, raw in arm_sites:
+            if raw not in arm_cls:
+                if len(arm_orig) >= 0x10000:
+                    v3ok = False
+                    break
+                arm_cls[raw] = len(arm_orig)
+                arm_orig.append(raw)
+
     for addr, raw in thumb_sites:
         off = addr - ROM_BASE
         if off + 2 > rom_size:
             continue
-        image[off:off + 2] = struct.pack('<H', 0xDF80)
+        if v3ok:
+            patched = 0xDF00 | (SHIM_SWIT_BASE + thumb_cls[raw])
+        else:
+            patched = 0xDF80
+        image[off:off + 2] = struct.pack('<H', patched)
     for addr, raw in arm_sites:
         off = addr - ROM_BASE
         if off + 4 > rom_size:
             continue
-        patched = (raw & 0xF0000000) | 0x0F800000
+        if v3ok:
+            patched = (raw & 0xF0000000) | 0x0F000000 | 0x00800000 | arm_cls[raw]
+        else:
+            patched = (raw & 0xF0000000) | 0x0F800000
         image[off:off + 4] = struct.pack('<I', patched)
 
-    # Shim blob + v2 site table in the cave.
+    # Shim blob + site table in the cave.
     cave_off = SHIM_CAVE_BASE - ROM_BASE
     image[cave_off:cave_off + len(blob)] = blob
     tbl_off = SHIM_TABLE_BASE - ROM_BASE
-    hdr = struct.pack('<4I', SHIM_SITE_TABLE_MAGIC, SHIM_SITE_TABLE_VERSION2,
-                      len(thumb_sites), len(arm_sites))
-    table = bytearray(hdr)
-    for addr, raw in thumb_sites:
-        table += struct.pack('<2I', addr, raw)
-    for addr, raw in arm_sites:
-        table += struct.pack('<2I', addr, raw)
+    if v3ok:
+        table = bytearray(0x110)
+        struct.pack_into('<4I', table, 0, SHIM_SITE_TABLE_MAGIC, 3,
+                         len(thumb_orig), len(arm_orig))
+        for i, raw in enumerate(thumb_orig):
+            struct.pack_into('<H', table, 0x10 + 2 * i, raw)
+        for raw in arm_orig:
+            table += struct.pack('<I', raw)
+        table_version = 3
+    else:
+        table = bytearray(struct.pack('<4I', SHIM_SITE_TABLE_MAGIC,
+                                      SHIM_SITE_TABLE_VERSION2,
+                                      len(thumb_sites), len(arm_sites)))
+        for addr, raw in thumb_sites:
+            table += struct.pack('<2I', addr, raw)
+        for addr, raw in arm_sites:
+            table += struct.pack('<2I', addr, raw)
+        table_version = 2
     if tbl_off + len(table) > ROM_WINDOW_SIZE:
         raise ValueError('site table does not fit in ROM window')
     image[tbl_off:tbl_off + len(table)] = table
@@ -137,6 +181,9 @@ def build_install_image(rom_path: str, shim_bin_path: str = DEFAULT_SHIM_BIN,
         'handler_addr': handler_addr,
         'count_thumb': len(thumb_sites),
         'count_arm': len(arm_sites),
+        'table_version': table_version,
+        'thumb_classes': len(thumb_orig),
+        'arm_classes': len(arm_orig),
         'blob_size': len(blob),
         'table_size': len(table),
     }

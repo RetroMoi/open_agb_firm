@@ -2,12 +2,39 @@
  *   This file is part of open_agb_firm
  *   Copyright (C) 2026 open_agb_firm contributors
  *
- *   Static scanner for GBA ARM/Thumb instructions accessing the SIO block.
- *   Port of tools/sio_trap/scan_sio.py with forward-branch state propagation:
- *   whenever a B/Bcc target is forward, the current register-constant state
- *   is recorded and applied when the linear scan reaches that address. This
- *   recovers accesses in loop headers / merged blocks that a plain linear
- *   sweep with resets at branches misses (seen with GCC -O2 code).
+ *   This program is free software: you can redistribute it and/or modify
+ *   it under the terms of the GNU General Public License as published by
+ *   the Free Software Foundation, either version 3 of the License, or
+ *   (at your option) any later version.
+ *
+ *   This program is distributed in the hope that it will be useful,
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *   GNU General Public License for more details.
+ *
+ *   You should have received a copy of the GNU General Public License
+ *   along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/*
+ * Static scanner for GBA ARM/Thumb instructions accessing the SIO block.
+ * Port of tools/sio_trap/scan_sio.py with forward-branch state propagation:
+ * whenever a B/Bcc target is forward, the current register-constant state
+ * is recorded and merged when the linear scan reaches that address. This
+ * recovers accesses in loop headers / merged blocks that a plain linear
+ * sweep with resets at branches misses (seen with GCC -O2 code).
+ *
+ * Register constants are optimistic sets of possible values (finite abstract
+ * domain): conditional instructions add alternatives instead of overwriting
+ * or clearing values, and pending branch states merge alternatives. Compiler
+ * idioms that select between two base pointers by condition code, e.g.:
+ *     moveq r2, #0x04000000
+ *     ldrne r2, =0x04000100
+ *     streq r3, [r2, #0x120]
+ *     strhne r3, [r2, #0x2a]
+ * therefore expose both SIO accesses. Extra trap sites are harmless because
+ * the trap handler emulates the original instruction with the real runtime
+ * registers.
  */
 
 #include <stdint.h>
@@ -15,12 +42,18 @@
 #include <stddef.h>
 #include "arm11/scan_sio.h"
 
-#define PEND_SLOTS 128u
+// Forward-branch state table. The linear sweep interprets both ARM and Thumb
+// halves of the ROM, so data/mixed code produces many bogus forward branches;
+// keep enough slots that real pending states are not displaced, and never
+// evict an existing state when the table is full (see pendingRecord).
+#define PEND_SLOTS      1024u
+#define REG_COUNT       13u
+#define REG_MAX_VALS    4u
 
 typedef struct
 {
-	uint32_t v[13];
-	uint16_t known; // bit r => v[r] is a known constant (r = 0..12)
+	uint8_t  n[REG_COUNT];                  // 0 = unknown, else number of possible values
+	uint32_t v[REG_COUNT][REG_MAX_VALS];    // possible constant values
 } Regs;
 
 typedef struct
@@ -76,7 +109,7 @@ static inline bool inSioRange(uint32_t addr, uint32_t size)
 }
 
 static void addSite(Ctx *c, uint32_t addr, uint32_t insn, uint32_t eff, uint32_t off,
-                    bool load, uint8_t size, bool sign, uint8_t cond, uint8_t rd,
+                    bool load, uint8_t size, uint8_t sign, uint8_t cond, uint8_t rd,
                     uint8_t baseReg, uint8_t writeback, bool swp)
 {
 	if(c->out->count >= c->out->capacity)
@@ -101,45 +134,91 @@ static void addSite(Ctx *c, uint32_t addr, uint32_t insn, uint32_t eff, uint32_t
 }
 
 // ---------------------------------------------------------------------------
-// Register constants.
+// Register constant sets.
 // ---------------------------------------------------------------------------
 static inline void regsReset(Regs *r)
 {
-	r->known = 0;
+	for(uint32_t i = 0; i < REG_COUNT; i++) r->n[i] = 0;
 }
 
 // Calls only clobber caller-saved registers (AAPCS: r0-r3, r12). Callee-saved
 // registers (r4-r11) commonly keep SIO base addresses across calls.
 static inline void regsResetCaller(Regs *r)
 {
-	r->known &= (uint16_t)~((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 12));
+	r->n[0] = 0;
+	r->n[1] = 0;
+	r->n[2] = 0;
+	r->n[3] = 0;
+	r->n[12] = 0;
 }
 
-static inline bool regRead(const Regs *r, uint32_t reg, uint32_t pcValue, uint32_t *val)
+static inline bool regsAny(const Regs *r)
 {
-	if(reg == 15u) { *val = pcValue; return true; }
-	if(reg >= 13u) return false;
-	if(!((r->known >> reg) & 1u)) return false;
-	*val = r->v[reg];
-	return true;
+	for(uint32_t i = 0; i < REG_COUNT; i++)
+		if(r->n[i] != 0) return true;
+	return false;
 }
 
-static inline void regWrite(Regs *r, uint32_t reg, bool ok, uint32_t val, bool uncond)
+// Add a value to a local result set (deduplicated, capped).
+static inline void setAdd(uint32_t *vals, uint32_t *count, uint32_t val)
 {
-	if(reg >= 13u) return;
-	const uint16_t bit = (uint16_t)(1u << reg);
-	if(uncond && ok)
+	for(uint32_t i = 0; i < *count; i++)
+		if(vals[i] == val) return;
+	if(*count < REG_MAX_VALS) vals[(*count)++] = val;
+}
+
+// Writes a set of possible constant values to a register.
+// replace = true (unconditional write): previous values are discarded.
+// replace = false (conditional write): values are merged into the existing
+// set (the instruction may not execute on some paths).
+static inline void regSetValues(Regs *r, uint32_t reg, const uint32_t *vals,
+                                uint32_t nvals, bool replace)
+{
+	if(reg >= REG_COUNT) return;
+	uint32_t n = replace ? 0u : r->n[reg];
+	for(uint32_t i = 0; i < nvals && n < REG_MAX_VALS; i++)
 	{
-		r->v[reg] = val;
-		r->known |= bit;
+		uint32_t j = 0;
+		for(; j < n; j++)
+			if(r->v[reg][j] == vals[i]) break;
+		if(j == n) r->v[reg][n++] = vals[i];
 	}
-	else
-		r->known &= (uint16_t)~bit;
+	r->n[reg] = (uint8_t)n;
 }
 
-static inline void regWriteUnknown(Regs *r, uint32_t reg)
+static inline void regSetOne(Regs *r, uint32_t reg, uint32_t val, bool replace)
 {
-	regWrite(r, reg, false, 0, false);
+	regSetValues(r, reg, &val, 1u, replace);
+}
+
+// A write whose result is not known. Unconditional writes make the register
+// unknown; conditional writes keep the previous possible values (optimistic:
+// the instruction may be skipped).
+static inline void regUnknown(Regs *r, uint32_t reg, bool replace)
+{
+	if(reg < REG_COUNT && replace) r->n[reg] = 0;
+}
+
+static inline uint32_t regGetValues(const Regs *r, uint32_t reg, uint32_t pcValue,
+                                    uint32_t out[REG_MAX_VALS])
+{
+	if(reg == 15u)
+	{
+		out[0] = pcValue;
+		return 1u;
+	}
+	if(reg >= REG_COUNT) return 0u;
+	const uint32_t n = r->n[reg];
+	for(uint32_t i = 0; i < n; i++) out[i] = r->v[reg][i];
+	return n;
+}
+
+// Merge possible values from src into dst (optimistic union).
+static void regsMerge(Regs *dst, const Regs *src)
+{
+	for(uint32_t reg = 0; reg < REG_COUNT; reg++)
+		if(src->n[reg] != 0)
+			regSetValues(dst, reg, src->v[reg], src->n[reg], false);
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +232,8 @@ static void pendingClear(Ctx *c)
 
 static void pendingRecord(Ctx *c, uint32_t target, const Regs *r)
 {
+	// A state with no known register constants cannot propagate anything.
+	if(!regsAny(r)) return;
 	// Only forward targets that are inside the image and properly aligned.
 	if(target <= c->curAddr || target < c->base) return;
 	const uint32_t end = c->base + c->size;
@@ -167,22 +248,17 @@ static void pendingRecord(Ctx *c, uint32_t target, const Regs *r)
 		Pending *const p = &c->pend[(h + i) & (PEND_SLOTS - 1u)];
 		if(p->addr == target)
 		{
-			// Merge: keep only constants agreed by all known predecessors.
-			uint16_t k = (uint16_t)(p->regs.known & r->known);
-			for(uint32_t reg = 0; reg < 13u; reg++)
-			{
-				const uint16_t bit = (uint16_t)(1u << reg);
-				if((k & bit) && p->regs.v[reg] != r->v[reg])
-					k &= (uint16_t)~bit;
-			}
-			p->regs.known = k;
+			// Merge possible values from all known predecessors.
+			regsMerge(&p->regs, r);
 			return;
 		}
 		if(empty < 0 && p->addr == 0xFFFFFFFFu) empty = (int32_t)((h + i) & (PEND_SLOTS - 1u));
 	}
 
-	const uint32_t slot = (empty >= 0) ? (uint32_t)empty : h;
-	Pending *const p = &c->pend[slot];
+	// Drop the new state if the table is full instead of evicting an older
+	// (possibly real) pending state.
+	if(empty < 0) return;
+	Pending *const p = &c->pend[empty];
 	p->addr = target;
 	p->regs = *r;
 }
@@ -257,61 +333,80 @@ static inline int32_t signExtend(uint32_t v, uint32_t bits)
 // ---------------------------------------------------------------------------
 static void armMemoryAccess(Ctx *c, uint32_t addr, uint32_t insn, Regs *r,
                             uint32_t cond, bool uncond, uint32_t rn, uint32_t rd,
-                            bool haveOffset, uint32_t offset, bool load, uint8_t size,
-                            bool sign, bool p, bool w, bool literalLoad,
-                            bool haveLiteral, uint32_t literalVal, bool swp)
+                            const uint32_t *offsets, uint32_t noffsets,
+                            bool load, uint8_t size, bool sign, bool p, bool w,
+                            bool literalLoad, bool haveLiteral, uint32_t literalVal,
+                            bool swp)
 {
-	uint32_t base = 0;
-	const bool baseKnown = regRead(r, rn, addr + 8u, &base);
 	const bool U = ((insn >> 23) & 1u) != 0;
 
-	if(!haveOffset || (!baseKnown && rn != 15u))
+	if(literalLoad)
+	{
+		if(haveLiteral) regSetOne(r, rd, literalVal, uncond);
+		else regUnknown(r, rd, uncond);
+		return;
+	}
+
+	uint32_t bases[REG_MAX_VALS];
+	const uint32_t nbases = regGetValues(r, rn, addr + 8u, bases);
+
+	if(noffsets == 0u || nbases == 0u)
 	{
 		if(load)
 		{
 			if(rd == 15u) { if(uncond) regsReset(r); }
-			else regWriteUnknown(r, rd);
+			else regUnknown(r, rd, uncond);
 		}
-		if(rn != 15u && (w || !p)) regWriteUnknown(r, rn);
+		if(rn != 15u && (w || !p)) regUnknown(r, rn, uncond);
 		return;
 	}
 
-	const uint32_t signedOff = U ? offset : (0u - offset);
-	uint32_t eff, newBase;
-	if(p)
+	bool siteAdded = false;
+	uint32_t newBases[REG_MAX_VALS];
+	uint32_t nNewBases = 0;
+	for(uint32_t bi = 0; bi < nbases; bi++)
 	{
-		eff = base + signedOff;
-		newBase = w ? eff : base;
-	}
-	else
-	{
-		eff = base;
-		newBase = base + signedOff;
-	}
+		for(uint32_t oi = 0; oi < noffsets; oi++)
+		{
+			const uint32_t signedOff = U ? offsets[oi] : (0u - offsets[oi]);
+			uint32_t eff, newBase;
+			if(p)
+			{
+				eff = bases[bi] + signedOff;
+				newBase = w ? eff : bases[bi];
+			}
+			else
+			{
+				eff = bases[bi];
+				newBase = bases[bi] + signedOff;
+			}
 
-	if(rn == 15u && literalLoad)
-	{
-		if(haveLiteral) regWrite(r, rd, true, literalVal, uncond);
-		else regWriteUnknown(r, rd);
-		return;
-	}
-
-	if(inSioRange(eff, size))
-	{
-		const uint8_t wb = (p && w) ? 1u : (!p ? 2u : 0u);
-		addSite(c, addr, insn, eff, signedOff, load, size, sign, (uint8_t)cond,
-		        (uint8_t)rd, (uint8_t)rn, wb, swp);
+			if(!siteAdded && inSioRange(eff, size))
+			{
+				const uint8_t wb = (p && w) ? 1u : (!p ? 2u : 0u);
+				addSite(c, addr, insn, eff, signedOff, load, size, sign, (uint8_t)cond,
+				        (uint8_t)rd, (uint8_t)rn, wb, swp);
+				siteAdded = true;
+			}
+			if(w || !p) setAdd(newBases, &nNewBases, newBase);
+		}
 	}
 
 	if(load)
 	{
+		// Conditional loads keep the optimistic linear values: the
+		// opposite-condition path is often the one reaching the next access.
 		if(rd == 15u) { if(uncond) regsReset(r); }
-		else regWriteUnknown(r, rd);
+		else regUnknown(r, rd, uncond);
 	}
 	if(rn != 15u && (w || !p))
 	{
-		if(load && rd == rn) regWriteUnknown(r, rn);
-		else regWrite(r, rn, true, newBase, uncond);
+		if(load && rd == rn)
+			regUnknown(r, rn, uncond);
+		else if(nNewBases != 0u)
+			regSetValues(r, rn, newBases, nNewBases, uncond);
+		else
+			regUnknown(r, rn, uncond);
 	}
 }
 
@@ -326,38 +421,41 @@ static void armSingle(Ctx *c, uint32_t addr, uint32_t insn, Regs *r, uint32_t co
 	const uint32_t rn = (insn >> 16) & 0xFu;
 	const uint32_t rd = (insn >> 12) & 0xFu;
 
-	bool have = false;
-	uint32_t offset = 0;
+	uint32_t offsets[REG_MAX_VALS];
+	uint32_t noffsets = 0;
 	if(I)
 	{
 		const uint32_t rm = insn & 0xFu;
 		const uint32_t shiftImm = (insn >> 7) & 0x1Fu;
 		const uint32_t shiftType = (insn >> 5) & 3u;
-		uint32_t rmVal;
-		if(regRead(r, rm, addr + 8u, &rmVal))
+		uint32_t rmVals[REG_MAX_VALS];
+		const uint32_t nrm = regGetValues(r, rm, addr + 8u, rmVals);
+		for(uint32_t i = 0; i < nrm; i++)
 		{
-			if(shiftImm == 0u && shiftType == 0u) { offset = rmVal; have = true; }
-			else have = shiftValue(rmVal, shiftType, shiftImm, &offset);
+			uint32_t v = 0;
+			if(shiftImm == 0u && shiftType == 0u) v = rmVals[i];
+			else if(!shiftValue(rmVals[i], shiftType, shiftImm, &v)) continue;
+			setAdd(offsets, &noffsets, v);
 		}
 	}
 	else
 	{
-		offset = insn & 0xFFFu;
-		have = true;
+		offsets[0] = insn & 0xFFFu;
+		noffsets = 1u;
 	}
 
-	const bool literalLoad = (L && rn == 15u && P && !W && have);
+	const bool literalLoad = (L && rn == 15u && P && !W && noffsets != 0u);
 	bool haveLiteral = false;
 	uint32_t literalVal = 0;
 	if(literalLoad)
 	{
 		const uint32_t base = addr + 8u;
-		const uint32_t eff = base + (U ? offset : (0u - offset));
+		const uint32_t eff = base + (U ? offsets[0] : (0u - offsets[0]));
 		if(B) { uint8_t b; if(rd8(c, eff, &b)) { literalVal = b; haveLiteral = true; } }
 		else   { uint32_t v; if(rd32(c, eff & ~3u, &v)) { literalVal = v; haveLiteral = true; } }
 	}
 
-	armMemoryAccess(c, addr, insn, r, cond, uncond, rn, rd, have, offset,
+	armMemoryAccess(c, addr, insn, r, cond, uncond, rn, rd, offsets, noffsets,
 	                L != 0, B ? 1u : 4u, false, P != 0, W != 0,
 	                literalLoad, haveLiteral, literalVal, false);
 }
@@ -372,11 +470,18 @@ static void armHalfword(Ctx *c, uint32_t addr, uint32_t insn, Regs *r, uint32_t 
 	const uint32_t rd = (insn >> 12) & 0xFu;
 	const uint32_t op = (insn >> 5) & 3u;
 
-	bool have = false;
-	uint32_t offset = 0;
+	uint32_t offsets[REG_MAX_VALS];
+	uint32_t noffsets = 0;
 	// Bit 22 (I) == 1: immediate (immH:immL); 0: register (Rm).
-	if(I) { offset = ((insn >> 4) & 0xF0u) | (insn & 0xFu); have = true; }
-	else  have = regRead(r, insn & 0xFu, addr + 8u, &offset);
+	if(I)
+	{
+		offsets[0] = ((insn >> 4) & 0xF0u) | (insn & 0xFu);
+		noffsets = 1u;
+	}
+	else
+	{
+		noffsets = regGetValues(r, insn & 0xFu, addr + 8u, offsets);
+	}
 
 	uint8_t size;
 	bool sign;
@@ -384,7 +489,7 @@ static void armHalfword(Ctx *c, uint32_t addr, uint32_t insn, Regs *r, uint32_t 
 	else if(op == 2u) { size = 1; sign = true; }
 	else { size = 2; sign = true; }
 
-	armMemoryAccess(c, addr, insn, r, cond, uncond, rn, rd, have, offset,
+	armMemoryAccess(c, addr, insn, r, cond, uncond, rn, rd, offsets, noffsets,
 	                L != 0, size, sign, P != 0, W != 0, false, false, 0, false);
 }
 
@@ -407,22 +512,27 @@ static void armBlock(Ctx *c, uint32_t addr, uint32_t insn, Regs *r, bool uncond)
 
 	if(W)
 	{
-		uint32_t base;
-		if(!regRead(r, rn, addr + 8u, &base))
-			regWriteUnknown(r, rn);
+		uint32_t bases[REG_MAX_VALS];
+		const uint32_t nbases = regGetValues(r, rn, addr + 8u, bases);
+		if(nbases == 0u || (L && (rlist & (1u << rn))))
+		{
+			regUnknown(r, rn, uncond);
+		}
 		else
 		{
+			uint32_t newBases[REG_MAX_VALS];
+			uint32_t nNewBases = 0;
 			uint32_t delta = 4u * count;
 			if(!U) delta = 0u - delta;
-			const uint32_t newBase = base + delta;
-			if(L && (rlist & (1u << rn))) regWriteUnknown(r, rn);
-			else if(rn != 15u) regWrite(r, rn, true, newBase, uncond);
+			for(uint32_t i = 0; i < nbases; i++)
+				setAdd(newBases, &nNewBases, bases[i] + delta);
+			if(rn != 15u) regSetValues(r, rn, newBases, nNewBases, uncond);
 		}
 	}
-	if(L)
+	if(L && uncond)
 	{
-		for(uint32_t reg = 0; reg < 13u; reg++)
-			if(rlist & (1u << reg)) regWriteUnknown(r, reg);
+		for(uint32_t reg = 0; reg < REG_COUNT; reg++)
+			if(rlist & (1u << reg)) r->n[reg] = 0;
 	}
 }
 
@@ -437,43 +547,64 @@ static void armDataProc(Ctx *c, uint32_t addr, uint32_t insn, Regs *r, bool unco
 
 	if(opcode >= 8u && opcode <= 11u) return; // TST/TEQ/CMP/CMN
 
-	bool haveOp2 = false;
-	uint32_t op2 = 0;
-	if(I) { op2 = armExpandImm(insn & 0xFFFu); haveOp2 = true; }
+	// Operand 2 values.
+	uint32_t op2[REG_MAX_VALS];
+	uint32_t nop2 = 0;
+	if(I)
+	{
+		op2[0] = armExpandImm(insn & 0xFFFu);
+		nop2 = 1u;
+	}
 	else
 	{
 		const uint32_t rm = insn & 0xFu;
 		const uint32_t shiftImm = (insn >> 7) & 0x1Fu;
 		const uint32_t shiftType = (insn >> 5) & 3u;
-		uint32_t rmVal;
-		if(regRead(r, rm, addr + 8u, &rmVal))
+		uint32_t rmVals[REG_MAX_VALS];
+		const uint32_t nrm = regGetValues(r, rm, addr + 8u, rmVals);
+		for(uint32_t i = 0; i < nrm; i++)
 		{
-			if(shiftImm == 0u && shiftType == 0u) { op2 = rmVal; haveOp2 = true; }
-			else haveOp2 = shiftValue(rmVal, shiftType, shiftImm, &op2);
+			uint32_t v = 0;
+			if(shiftImm == 0u && shiftType == 0u) v = rmVals[i];
+			else if(!shiftValue(rmVals[i], shiftType, shiftImm, &v)) continue;
+			setAdd(op2, &nop2, v);
 		}
 	}
 
-	bool haveRes = false;
-	uint32_t res = 0;
-	if(haveOp2)
+	uint32_t results[REG_MAX_VALS];
+	uint32_t nresults = 0;
+	if(nop2 != 0u)
 	{
-		if(opcode == 13u) { res = op2; haveRes = true; }
-		else if(opcode == 15u) { res = ~op2; haveRes = true; }
+		if(opcode == 13u) // MOV
+		{
+			for(uint32_t i = 0; i < nop2; i++) setAdd(results, &nresults, op2[i]);
+		}
+		else if(opcode == 15u) // MVN
+		{
+			for(uint32_t i = 0; i < nop2; i++) setAdd(results, &nresults, ~op2[i]);
+		}
 		else
 		{
-			uint32_t a;
-			if(regRead(r, rn, addr + 8u, &a))
+			uint32_t rnVals[REG_MAX_VALS];
+			const uint32_t nrn = regGetValues(r, rn, addr + 8u, rnVals);
+			for(uint32_t a = 0; a < nrn; a++)
 			{
-				switch(opcode)
+				for(uint32_t b = 0; b < nop2; b++)
 				{
-					case 0u:  res = a & op2; haveRes = true; break;
-					case 1u:  res = a ^ op2; haveRes = true; break;
-					case 2u:  res = a - op2; haveRes = true; break;
-					case 3u:  res = op2 - a; haveRes = true; break;
-					case 4u:  res = a + op2; haveRes = true; break;
-					case 12u: res = a | op2; haveRes = true; break;
-					case 14u: res = a & ~op2; haveRes = true; break;
-					default: break;
+					uint32_t res = 0;
+					bool ok = true;
+					switch(opcode)
+					{
+						case 0u:  res = rnVals[a] & op2[b]; break; // AND
+						case 1u:  res = rnVals[a] ^ op2[b]; break; // EOR
+						case 2u:  res = rnVals[a] - op2[b]; break; // SUB
+						case 3u:  res = op2[b] - rnVals[a]; break; // RSB
+						case 4u:  res = rnVals[a] + op2[b]; break; // ADD
+						case 12u: res = rnVals[a] | op2[b]; break; // ORR
+						case 14u: res = rnVals[a] & ~op2[b]; break; // BIC
+						default:  ok = false; break;
+					}
+					if(ok) setAdd(results, &nresults, res);
 				}
 			}
 		}
@@ -481,11 +612,13 @@ static void armDataProc(Ctx *c, uint32_t addr, uint32_t insn, Regs *r, bool unco
 
 	if(rd == 15u)
 	{
-		if(uncond && S && !haveRes) regsReset(r);
-		else if(uncond && opcode == 13u) regsReset(r);
+		if(uncond && S && nresults == 0u) regsReset(r);
+		else if(uncond && (opcode == 13u || opcode == 15u)) regsReset(r);
 		return;
 	}
-	regWrite(r, rd, haveRes, res, uncond);
+	// Optimistic: conditional operations merge their possible results
+	// instead of overwriting or clearing the register.
+	regSetValues(r, rd, results, nresults, uncond);
 }
 
 static void armStep(Ctx *c, uint32_t addr, uint32_t insn, Regs *r)
@@ -534,13 +667,13 @@ static void armStep(Ctx *c, uint32_t addr, uint32_t insn, Regs *r)
 	// Multiply / Multiply long.
 	if((insn & 0x0FC000F0u) == 0x00000090u)
 	{
-		regWriteUnknown(r, (insn >> 16) & 0xFu);
+		regUnknown(r, (insn >> 16) & 0xFu, uncond);
 		return;
 	}
 	if((insn & 0x0F8000F0u) == 0x00800090u)
 	{
-		regWriteUnknown(r, (insn >> 16) & 0xFu);
-		regWriteUnknown(r, (insn >> 12) & 0xFu);
+		regUnknown(r, (insn >> 16) & 0xFu, uncond);
+		regUnknown(r, (insn >> 12) & 0xFu, uncond);
 		return;
 	}
 
@@ -550,9 +683,10 @@ static void armStep(Ctx *c, uint32_t addr, uint32_t insn, Regs *r)
 		const uint32_t rn = (insn >> 16) & 0xFu;
 		const uint32_t rd = (insn >> 12) & 0xFu;
 		const bool load = ((insn >> 20) & 1u) != 0;
-		armMemoryAccess(c, addr, insn, r, cond, uncond, rn, rd, true, 0u,
+		static const uint32_t zero = 0u;
+		armMemoryAccess(c, addr, insn, r, cond, uncond, rn, rd, &zero, 1u,
 		                load, 4u, false, true, false, false, false, 0u, true);
-		regWriteUnknown(r, rd);
+		regUnknown(r, rd, uncond);
 		return;
 	}
 
@@ -581,9 +715,16 @@ static void armStep(Ctx *c, uint32_t addr, uint32_t insn, Regs *r)
 // ---------------------------------------------------------------------------
 // Thumb emulation/scan.
 // ---------------------------------------------------------------------------
-static inline void tWrite(Regs *r, uint32_t rd, bool ok, uint32_t val)
+// Thumb instructions are unconditional: a computed set replaces the register;
+// an empty/unknown result clears it.
+static inline void tSet(Regs *r, uint32_t rd, const uint32_t *vals, uint32_t nvals)
 {
-	regWrite(r, rd, ok, val, true);
+	if(rd < REG_COUNT) regSetValues(r, rd, vals, nvals, true);
+}
+
+static inline void tClear(Regs *r, uint32_t rd)
+{
+	if(rd < REG_COUNT) r->n[rd] = 0;
 }
 
 static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
@@ -598,23 +739,31 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 			const uint32_t rnImm = (hw >> 6) & 7u;
 			const uint32_t rs = (hw >> 3) & 7u;
 			const uint32_t rd = hw & 7u;
-			uint32_t rsVal, op2;
-			const bool rsOk = regRead(r, rs, 0, &rsVal);
-			const bool op2Ok = I ? (op2 = rnImm, true) : regRead(r, rnImm, 0, &op2);
-			if(!I) op2 &= 0xFFFFFFFFu;
-			if(rsOk && op2Ok) tWrite(r, rd, true, sub ? (rsVal - op2) : (rsVal + op2));
-			else tWrite(r, rd, false, 0);
+			uint32_t rsVals[REG_MAX_VALS], op2Vals[REG_MAX_VALS], res[REG_MAX_VALS];
+			const uint32_t nrs = regGetValues(r, rs, 0, rsVals);
+			uint32_t nop2;
+			if(I) { op2Vals[0] = rnImm; nop2 = 1u; }
+			else nop2 = regGetValues(r, rnImm, 0, op2Vals);
+			uint32_t nres = 0;
+			for(uint32_t a = 0; a < nrs; a++)
+				for(uint32_t b = 0; b < nop2; b++)
+					setAdd(res, &nres, sub ? (rsVals[a] - op2Vals[b]) : (rsVals[a] + op2Vals[b]));
+			tSet(r, rd, res, nres);
 			return;
 		}
 		const uint32_t op = (hw >> 11) & 3u;
 		const uint32_t amount = (hw >> 6) & 0x1Fu;
 		const uint32_t rs = (hw >> 3) & 7u;
 		const uint32_t rd = hw & 7u;
-		uint32_t rsVal, res = 0;
-		bool ok = false;
-		if(regRead(r, rs, 0, &rsVal))
-			ok = shiftValue(rsVal, op, amount, &res);
-		tWrite(r, rd, ok, res);
+		uint32_t rsVals[REG_MAX_VALS], res[REG_MAX_VALS];
+		const uint32_t nrs = regGetValues(r, rs, 0, rsVals);
+		uint32_t nres = 0;
+		for(uint32_t i = 0; i < nrs; i++)
+		{
+			uint32_t v = 0;
+			if(shiftValue(rsVals[i], op, amount, &v)) setAdd(res, &nres, v);
+		}
+		tSet(r, rd, res, nres);
 		return;
 	}
 
@@ -624,14 +773,19 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		const uint32_t op = (hw >> 11) & 3u;
 		const uint32_t rd = (hw >> 8) & 7u;
 		const uint32_t imm = hw & 0xFFu;
-		if(op == 0u) tWrite(r, rd, true, imm);
+		if(op == 0u)
+		{
+			const uint32_t v = imm;
+			tSet(r, rd, &v, 1u);
+		}
 		else if(op == 2u || op == 3u)
 		{
-			uint32_t old;
-			if(regRead(r, rd, 0, &old))
-				tWrite(r, rd, true, op == 2u ? (old + imm) : (old - imm));
-			else
-				tWrite(r, rd, false, 0);
+			uint32_t oldVals[REG_MAX_VALS], res[REG_MAX_VALS];
+			const uint32_t nold = regGetValues(r, rd, 0, oldVals);
+			uint32_t nres = 0;
+			for(uint32_t i = 0; i < nold; i++)
+				setAdd(res, &nres, op == 2u ? (oldVals[i] + imm) : (oldVals[i] - imm));
+			tSet(r, rd, res, nres);
 		}
 		return;
 	}
@@ -642,26 +796,49 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		const uint32_t op = (hw >> 6) & 0xFu;
 		const uint32_t rs = (hw >> 3) & 7u;
 		const uint32_t rd = hw & 7u;
-		uint32_t a, b;
-		const bool aOk = regRead(r, rd, 0, &a);
-		const bool bOk = regRead(r, rs, 0, &b);
-		bool ok = false;
-		uint32_t res = 0;
-		if(op == 0u && aOk && bOk) { res = a & b; ok = true; }
-		else if(op == 1u && aOk && bOk) { res = a ^ b; ok = true; }
-		else if((op == 2u || op == 3u || op == 4u || op == 7u) && aOk && bOk)
+		if(op == 8u || op == 10u || op == 11u) return; // TST/CMP/CMN
+		uint32_t aVals[REG_MAX_VALS], bVals[REG_MAX_VALS], res[REG_MAX_VALS];
+		const uint32_t na = regGetValues(r, rd, 0, aVals);
+		const uint32_t nb = regGetValues(r, rs, 0, bVals);
+		uint32_t nres = 0;
+		if(op == 0u || op == 1u || op == 12u || op == 13u || op == 14u)
+		{
+			for(uint32_t i = 0; i < na; i++)
+			{
+				for(uint32_t j = 0; j < nb; j++)
+				{
+					uint32_t v = 0;
+					if(op == 0u) v = aVals[i] & bVals[j];
+					else if(op == 1u) v = aVals[i] ^ bVals[j];
+					else if(op == 12u) v = aVals[i] | bVals[j];
+					else if(op == 13u) v = aVals[i] * bVals[j];
+					else v = aVals[i] & ~bVals[j];
+					setAdd(res, &nres, v);
+				}
+			}
+		}
+		else if(op >= 2u && op <= 7u)
 		{
 			uint32_t st = 0;
 			if(op == 2u) st = 0; else if(op == 3u) st = 1; else if(op == 4u) st = 2; else st = 3;
-			ok = shiftValue(a, st, b & 0xFFu, &res);
+			for(uint32_t i = 0; i < na; i++)
+			{
+				for(uint32_t j = 0; j < nb; j++)
+				{
+					uint32_t v = 0;
+					if(shiftValue(aVals[i], st, bVals[j] & 0xFFu, &v)) setAdd(res, &nres, v);
+				}
+			}
 		}
-		else if(op == 9u && aOk) { res = 0u - a; ok = true; }
-		else if(op == 12u && aOk && bOk) { res = a | b; ok = true; }
-		else if(op == 13u && aOk && bOk) { res = a * b; ok = true; }
-		else if(op == 14u && aOk && bOk) { res = a & ~b; ok = true; }
-		else if(op == 15u && bOk) { res = ~b; ok = true; }
-		if(op == 8u || op == 10u || op == 11u) return;
-		tWrite(r, rd, ok, res);
+		else if(op == 9u) // NEG Rd, Rs
+		{
+			for(uint32_t j = 0; j < nb; j++) setAdd(res, &nres, 0u - bVals[j]);
+		}
+		else if(op == 15u) // MVN Rd, Rs
+		{
+			for(uint32_t j = 0; j < nb; j++) setAdd(res, &nres, ~bVals[j]);
+		}
+		tSet(r, rd, res, nres);
 		return;
 	}
 
@@ -677,17 +854,21 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		if(op == 0u)
 		{
 			if(rd == 15u) { regsReset(r); return; }
-			uint32_t a, b;
-			const bool aOk = regRead(r, rd, 0, &a);
-			const bool bOk = regRead(r, rs, 0, &b);
-			tWrite(r, rd, aOk && bOk, a + b);
+			uint32_t aVals[REG_MAX_VALS], bVals[REG_MAX_VALS], res[REG_MAX_VALS];
+			const uint32_t na = regGetValues(r, rd, 0, aVals);
+			const uint32_t nb = regGetValues(r, rs, 0, bVals);
+			uint32_t nres = 0;
+			for(uint32_t i = 0; i < na; i++)
+				for(uint32_t j = 0; j < nb; j++)
+					setAdd(res, &nres, aVals[i] + bVals[j]);
+			tSet(r, rd, res, nres);
 		}
 		else if(op == 2u)
 		{
 			if(rd == 15u) { regsReset(r); return; }
-			uint32_t b;
-			const bool ok = regRead(r, rs, 0, &b);
-			tWrite(r, rd, ok, b);
+			uint32_t bVals[REG_MAX_VALS];
+			const uint32_t nb = regGetValues(r, rs, 0, bVals);
+			tSet(r, rd, bVals, nb);
 		}
 		return;
 	}
@@ -699,8 +880,8 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		const uint32_t imm = hw & 0xFFu;
 		const uint32_t litAddr = ((addr + 4u) & ~3u) + (imm << 2);
 		uint32_t val;
-		if(rd32(c, litAddr, &val)) tWrite(r, rd, true, val);
-		else tWrite(r, rd, false, 0);
+		if(rd32(c, litAddr, &val)) tSet(r, rd, &val, 1u);
+		else tClear(r, rd);
 		return;
 	}
 
@@ -711,9 +892,9 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		const uint32_t ro = (hw >> 6) & 7u;
 		const uint32_t rb = (hw >> 3) & 7u;
 		const uint32_t rd = hw & 7u;
-		uint32_t base, off;
-		const bool baseOk = regRead(r, rb, 0, &base);
-		const bool offOk = regRead(r, ro, 0, &off);
+		uint32_t baseVals[REG_MAX_VALS], offVals[REG_MAX_VALS];
+		const uint32_t nb = regGetValues(r, rb, 0, baseVals);
+		const uint32_t no = regGetValues(r, ro, 0, offVals);
 		bool load = false, sign = false;
 		uint8_t size = 4;
 		switch(op)
@@ -727,14 +908,22 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 			case 6: load = true;  size = 1; sign = false; break;
 			default: load = true; size = 2; sign = true; break;
 		}
-		if(baseOk && offOk)
+		bool added = false;
+		for(uint32_t i = 0; i < nb && !added; i++)
 		{
-			const uint32_t eff = base + off;
-			if(inSioRange(eff, size))
-				addSite(c, addr, hw, eff, off, load, size, sign, 0xEu,
-				        (uint8_t)rd, (uint8_t)rb, 0, false);
+			for(uint32_t j = 0; j < no; j++)
+			{
+				const uint32_t eff = baseVals[i] + offVals[j];
+				if(inSioRange(eff, size))
+				{
+					addSite(c, addr, hw, eff, offVals[j], load, size, sign, 0xEu,
+					        (uint8_t)rd, (uint8_t)rb, 0, false);
+					added = true;
+					break;
+				}
+			}
 		}
-		if(load) tWrite(r, rd, false, 0);
+		if(load) tClear(r, rd);
 		return;
 	}
 
@@ -748,15 +937,20 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		const uint32_t rd = hw & 7u;
 		const uint8_t size = B ? 1u : 4u;
 		const uint32_t off = B ? imm5 : (imm5 << 2);
-		uint32_t base;
-		if(regRead(r, rb, 0, &base))
+		uint32_t baseVals[REG_MAX_VALS];
+		const uint32_t nb = regGetValues(r, rb, 0, baseVals);
+		bool added = false;
+		for(uint32_t i = 0; i < nb && !added; i++)
 		{
-			const uint32_t eff = base + off;
+			const uint32_t eff = baseVals[i] + off;
 			if(inSioRange(eff, size))
+			{
 				addSite(c, addr, hw, eff, off, L != 0, size, false, 0xEu,
 				        (uint8_t)rd, (uint8_t)rb, 0, false);
+				added = true;
+			}
 		}
-		if(L) tWrite(r, rd, false, 0);
+		if(L) tClear(r, rd);
 		return;
 	}
 
@@ -768,15 +962,20 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		const uint32_t rb = (hw >> 3) & 7u;
 		const uint32_t rd = hw & 7u;
 		const uint32_t off = imm5 << 1;
-		uint32_t base;
-		if(regRead(r, rb, 0, &base))
+		uint32_t baseVals[REG_MAX_VALS];
+		const uint32_t nb = regGetValues(r, rb, 0, baseVals);
+		bool added = false;
+		for(uint32_t i = 0; i < nb && !added; i++)
 		{
-			const uint32_t eff = base + off;
+			const uint32_t eff = baseVals[i] + off;
 			if(inSioRange(eff, 2u))
+			{
 				addSite(c, addr, hw, eff, off, L != 0, 2u, false, 0xEu,
 				        (uint8_t)rd, (uint8_t)rb, 0, false);
+				added = true;
+			}
 		}
-		if(L) tWrite(r, rd, false, 0);
+		if(L) tClear(r, rd);
 		return;
 	}
 
@@ -785,7 +984,7 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 	{
 		const uint32_t L = (hw >> 11) & 1u;
 		const uint32_t rd = (hw >> 8) & 7u;
-		if(L) tWrite(r, rd, false, 0);
+		if(L) tClear(r, rd);
 		return;
 	}
 
@@ -795,8 +994,12 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		const uint32_t sp = (hw >> 11) & 1u;
 		const uint32_t rd = (hw >> 8) & 7u;
 		const uint32_t imm = (hw & 0xFFu) << 2;
-		if(sp) tWrite(r, rd, false, 0);
-		else tWrite(r, rd, true, ((addr + 4u) & ~3u) + imm);
+		if(sp) tClear(r, rd);
+		else
+		{
+			const uint32_t v = ((addr + 4u) & ~3u) + imm;
+			tSet(r, rd, &v, 1u);
+		}
 		return;
 	}
 
@@ -812,7 +1015,7 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		{
 			if(rlist & 0x80u) { regsReset(r); return; }
 			for(uint32_t reg = 0; reg < 8u; reg++)
-				if(rlist & (1u << reg)) tWrite(r, reg, false, 0);
+				if(rlist & (1u << reg)) tClear(r, reg);
 		}
 		return;
 	}
@@ -826,11 +1029,9 @@ static void thumbStep(Ctx *c, uint32_t addr, uint16_t hw, Regs *r)
 		if(L)
 		{
 			for(uint32_t reg = 0; reg < 8u; reg++)
-				if(rlist & (1u << reg)) tWrite(r, reg, false, 0);
-			tWrite(r, rb, false, 0);
+				if(rlist & (1u << reg)) tClear(r, reg);
 		}
-		else
-			tWrite(r, rb, false, 0);
+		tClear(r, rb);
 		return;
 	}
 
@@ -891,15 +1092,7 @@ uint32_t sioScanRom(const uint8_t *rom, uint32_t size, uint32_t base, SioScanLis
 	{
 		c->curAddr = addr;
 		Regs pend;
-		if(pendingTake(c, addr, &pend))
-		{
-			uint16_t add = (uint16_t)(pend.known & ~regs.known);
-			uint16_t both = (uint16_t)(pend.known & regs.known);
-			bool conflict = false;
-			for(uint32_t reg = 0; reg < 13u && !conflict; reg++)
-				if((both >> reg) & 1u) conflict = pend.v[reg] != regs.v[reg];
-			if(add && !conflict) regs = pend;
-		}
+		if(pendingTake(c, addr, &pend)) regsMerge(&regs, &pend);
 		uint32_t insn;
 		if(!rd32(c, addr, &insn)) continue;
 		armStep(c, addr, insn, &regs);
@@ -913,15 +1106,7 @@ uint32_t sioScanRom(const uint8_t *rom, uint32_t size, uint32_t base, SioScanLis
 	{
 		c->curAddr = addr;
 		Regs pend;
-		if(pendingTake(c, addr, &pend))
-		{
-			uint16_t add = (uint16_t)(pend.known & ~regs.known);
-			uint16_t both = (uint16_t)(pend.known & regs.known);
-			bool conflict = false;
-			for(uint32_t reg = 0; reg < 13u && !conflict; reg++)
-				if((both >> reg) & 1u) conflict = pend.v[reg] != regs.v[reg];
-			if(add && !conflict) regs = pend;
-		}
+		if(pendingTake(c, addr, &pend)) regsMerge(&regs, &pend);
 		uint16_t hw;
 		if(!rd16(c, addr, &hw)) continue;
 		thumbStep(c, addr, hw, &regs);

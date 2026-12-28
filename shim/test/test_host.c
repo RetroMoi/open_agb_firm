@@ -740,6 +740,61 @@ static void testV2Table(void)
 	CHECK(g_regs[0] == 0x11111111u);
 }
 
+static void testV3Table(void)
+{
+	// v3 table: the trap opcode encodes a class id (unique original
+	// instruction), no runtime address lookup. Works for code copied to RAM.
+	u8 *const base = (u8*)SHIM_SITE_TABLE_BASE;
+	ShimSiteTableHeader *const hdr = (ShimSiteTableHeader*)base;
+	u16 *const thumbOrig = (u16*)(base + SHIM_SITE_TABLE_V3_THUMB_OFFSET);
+	u32 *const armOrig = (u32*)(base + SHIM_SITE_TABLE_V3_ARM_OFFSET);
+	memset(base, 0, 0x800);
+	hdr->magic = SHIM_SITE_TABLE_MAGIC;
+	hdr->version = SHIM_SITE_TABLE_VERSION3;
+	hdr->countThumb = 2;
+	hdr->countArm = 1;
+	thumbOrig[0] = 0x6008u; // str  r0,[r1,#0]
+	thumbOrig[1] = 0x8808u; // ldrh r0,[r1,#0]
+	armOrig[0]   = 0xE5810000u; // str r0,[r1,#0]
+	volatile u32 *const siodata32State = (volatile u32*)(SHIM_STATE_BASE + 8u);
+
+	// Thumb class 0 (SWI 0xDF80, imm 0x80): str r0,[r1].
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[0] = 0xCAFEBABEu; g_regs[1] = 0x04000120u; g_regs[13] = 0x08001236u;
+	shim_sio_site(0x80u, g_regs, 0x20u);
+	CHECK(*siodata32State == 0xCAFEBABEu);
+
+	// Thumb class 1 (SWI 0xDF81, imm 0x81): ldrh r0,[r1].
+	*siodata32State = 0xAABBCCDDu;
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[1] = 0x04000120u; g_regs[13] = 0x08001242u;
+	shim_sio_site(0x81u, g_regs, 0x20u);
+	CHECK(g_regs[0] == 0x0000CCDDu);
+
+	// Unknown Thumb class (imm 0x82): no emulation, register untouched.
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[0] = 0x11111111u; g_regs[1] = 0x04000120u; g_regs[13] = 0x08001246u;
+	shim_sio_site(0x82u, g_regs, 0x20u);
+	CHECK(g_regs[0] == 0x11111111u);
+
+	// ARM class 0: SWI trap word = cond|0x0F000000|0x800000|class at LR-4.
+	volatile u32 *const insnMem = (volatile u32*)(SHIM_SITE_TABLE_BASE + 0x700u);
+	*insnMem = 0xEF800000u; // class 0
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[0] = 0x13572468u; g_regs[1] = 0x04000120u;
+	g_regs[13] = (u32)(uintptr_t)insnMem + 4u;
+	shim_sio_site(0x80u, g_regs, 0x00u);
+	CHECK(*siodata32State == 0x13572468u);
+
+	// Unknown ARM class (5): no emulation.
+	*insnMem = 0xEF800005u;
+	memset(g_regs, 0, sizeof(g_regs));
+	g_regs[0] = 0x22222222u; g_regs[1] = 0x04000120u;
+	g_regs[13] = (u32)(uintptr_t)insnMem + 4u;
+	shim_sio_site(0x80u, g_regs, 0x00u);
+	CHECK(*siodata32State == 0x13572468u);
+}
+
 int main(void)
 {
 	void *m1 = mmap((void*)SHIM_STATE_BASE, SHIM_STATE_SIZE + 4096, PROT_READ | PROT_WRITE,
@@ -758,6 +813,7 @@ int main(void)
 	testNetworkPeers();
 	testAsyncSlaveTickInsideIsr();
 	testV2Table();
+	testV3Table();
 
 	if (g_failures)
 	{

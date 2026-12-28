@@ -183,27 +183,49 @@ static u32 setupRfuShimScanned(const u8 *const rom, const u32 size)
 	u32 handler = 0u;
 	if(list.count > 0u && list.dropped == 0u)
 	{
+		u8 *const cave = (u8*)(uintptr_t)(LGY_ROM_LOC + (SHIM_CAVE_BASE - 0x08000000u));
+		u8 *const tbl  = (u8*)(uintptr_t)(LGY_ROM_LOC + (SHIM_SITE_TABLE_BASE - 0x08000000u));
+		memcpy(cave, g_shimBlob, SHIM_BLOB_SIZE);
+
+		// Preferred v3 table: class-indexed traps. Each unique original SIO
+		// instruction gets a class id encoded in the SWI opcode itself
+		// (Thumb: 0xDF80|class, max 128 classes; ARM: imm24 = 0x800000|class).
+		// No runtime address lookup, so code copied by games into IWRAM/EWRAM
+		// (hot ISRs etc.) keeps trapping correctly.
+		ShimSiteTableHeader *const th = (ShimSiteTableHeader*)tbl;
+		u16 *const thumbOrig = (u16*)(tbl + SHIM_SITE_TABLE_V3_THUMB_OFFSET);
+		u32 *const armOrig   = (u32*)(tbl + SHIM_SITE_TABLE_V3_ARM_OFFSET);
 		u32 countThumb = 0u, countArm = 0u;
-		for(u32 i = 0; i < list.count; i++)
+		bool v3ok = true;
+		for(u32 i = 0; i < list.count && v3ok; i++)
 		{
-			if(sites[i].mode == SIO_SCAN_MODE_THUMB) countThumb++;
-			else                                     countArm++;
+			const SioSite *const s = &sites[i];
+			if(s->mode == SIO_SCAN_MODE_THUMB)
+			{
+				const u16 raw = (u16)(s->rawInsn & 0xFFFFu);
+				u32 cls = 0u;
+				while(cls < countThumb && thumbOrig[cls] != raw) cls++;
+				if(cls == countThumb)
+				{
+					if(countThumb >= SHIM_SITE_TABLE_V3_MAX_THUMB) { v3ok = false; break; }
+					thumbOrig[countThumb++] = raw;
+				}
+			}
+			else
+			{
+				const u32 raw = s->rawInsn;
+				u32 cls = 0u;
+				while(cls < countArm && armOrig[cls] != raw) cls++;
+				if(cls == countArm)
+				{
+					if(countArm >= 0x10000u) { v3ok = false; break; }
+					armOrig[countArm++] = raw;
+				}
+			}
 		}
-		if(countThumb <= maxByCave && countArm <= maxByCave &&
-		   (u64)(countThumb + countArm) * sizeof(ShimSiteV2) + sizeof(ShimSiteTableHeader) <= tableBytesAvail)
+
+		if(v3ok)
 		{
-			u8 *const cave = (u8*)(uintptr_t)(LGY_ROM_LOC + (SHIM_CAVE_BASE - 0x08000000u));
-			u8 *const tbl  = (u8*)(uintptr_t)(LGY_ROM_LOC + (SHIM_SITE_TABLE_BASE - 0x08000000u));
-			memcpy(cave, g_shimBlob, SHIM_BLOB_SIZE);
-
-			ShimSiteTableHeader *const th = (ShimSiteTableHeader*)tbl;
-			th->magic = SHIM_SITE_TABLE_MAGIC;
-			th->version = SHIM_SITE_TABLE_VERSION2;
-			th->countThumb = 0u;
-			th->countArm = 0u;
-			ShimSiteV2 *const thumbArr = (ShimSiteV2*)(tbl + sizeof(ShimSiteTableHeader));
-			ShimSiteV2 *const armArr = thumbArr + countThumb;
-
 			for(u32 i = 0; i < list.count; i++)
 			{
 				const SioSite *const s = &sites[i];
@@ -211,26 +233,78 @@ static u32 setupRfuShimScanned(const u8 *const rom, const u32 size)
 				if(s->mode == SIO_SCAN_MODE_THUMB)
 				{
 					if(off + 2u > size) continue;
-					const u32 n = th->countThumb++;
-					thumbArr[n].addr = s->address;
-					thumbArr[n].origInstr = s->rawInsn & 0xFFFFu;
-					volatile u16 *const p = (volatile u16*)(uintptr_t)(LGY_ROM_LOC + off);
-					*p = 0xDF80u;
+					const u16 raw = (u16)(s->rawInsn & 0xFFFFu);
+					u32 cls = 0u;
+					while(thumbOrig[cls] != raw) cls++;
+					*(volatile u16*)(uintptr_t)(LGY_ROM_LOC + off) =
+						(u16)(0xDF00u | (SHIM_SWI_BASE + cls));
 				}
 				else
 				{
 					if(off + 4u > size) continue;
-					const u32 n = th->countArm++;
-					armArr[n].addr = s->address;
-					armArr[n].origInstr = s->rawInsn;
-					volatile u32 *const p = (volatile u32*)(uintptr_t)(LGY_ROM_LOC + off);
-					*p = (s->rawInsn & 0xF0000000u) | 0x0F800000u;
+					const u32 raw = s->rawInsn;
+					u32 cls = 0u;
+					while(armOrig[cls] != raw) cls++;
+					*(volatile u32*)(uintptr_t)(LGY_ROM_LOC + off) =
+						(raw & 0xF0000000u) | 0x0F000000u | 0x00800000u | cls;
 				}
 			}
-
+			th->magic = SHIM_SITE_TABLE_MAGIC;
+			th->version = SHIM_SITE_TABLE_VERSION3;
+			th->countThumb = countThumb;
+			th->countArm = countArm;
 			const ShimHeader *const sh = (const ShimHeader*)cave;
 			if(sh->magic == SHIM_MAGIC && sh->version == SHIM_VERSION)
 				handler = sh->handlerAddr;
+		}
+		else
+		{
+			// v2 fallback (address-keyed table) for ROMs with more than 128
+			// unique Thumb SIO instructions.
+			u32 countT = 0u, countA = 0u;
+			for(u32 i = 0; i < list.count; i++)
+			{
+				if(sites[i].mode == SIO_SCAN_MODE_THUMB) countT++;
+				else                                     countA++;
+			}
+			if(countT <= maxByCave && countA <= maxByCave &&
+			   (u64)(countT + countA) * sizeof(ShimSiteV2) + sizeof(ShimSiteTableHeader) <= tableBytesAvail)
+			{
+				th->magic = SHIM_SITE_TABLE_MAGIC;
+				th->version = SHIM_SITE_TABLE_VERSION2;
+				th->countThumb = 0u;
+				th->countArm = 0u;
+				ShimSiteV2 *const thumbArr = (ShimSiteV2*)(tbl + sizeof(ShimSiteTableHeader));
+				ShimSiteV2 *const armArr = thumbArr + countT;
+
+				for(u32 i = 0; i < list.count; i++)
+				{
+					const SioSite *const s = &sites[i];
+					const u32 off = s->address - 0x08000000u;
+					if(s->mode == SIO_SCAN_MODE_THUMB)
+					{
+						if(off + 2u > size) continue;
+						const u32 n = th->countThumb++;
+						thumbArr[n].addr = s->address;
+						thumbArr[n].origInstr = s->rawInsn & 0xFFFFu;
+						volatile u16 *const p = (volatile u16*)(uintptr_t)(LGY_ROM_LOC + off);
+						*p = 0xDF80u;
+					}
+					else
+					{
+						if(off + 4u > size) continue;
+						const u32 n = th->countArm++;
+						armArr[n].addr = s->address;
+						armArr[n].origInstr = s->rawInsn;
+						volatile u32 *const p = (volatile u32*)(uintptr_t)(LGY_ROM_LOC + off);
+						*p = (s->rawInsn & 0xF0000000u) | 0x0F800000u;
+					}
+				}
+
+				const ShimHeader *const sh = (const ShimHeader*)cave;
+				if(sh->magic == SHIM_MAGIC && sh->version == SHIM_VERSION)
+					handler = sh->handlerAddr;
+			}
 		}
 	}
 

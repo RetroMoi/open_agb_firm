@@ -226,6 +226,15 @@ u8   shim_host_get_forward_on_tick(void) { return SIO->forwardOnTick; }
 u32 shim_sio_irq_handler(void)
 {
 	if(SIO->magic != SHIM_STATE_MAGIC) return 0u;
+	// Keep the RFU model clock and network alive on ordinary game IRQs
+	// (e.g. VBlank while the game idles waiting for a peer/connection): the
+	// adapter receives packets asynchronously on real hardware, without the
+	// game touching SIO. rfu_net_poll() is internally throttled/backed off.
+	if(SIO->irqMode != 2u)
+	{
+		shim_sio_update_time();
+		rfu_net_poll();
+	}
 	if((REG_IF_R & 0x0080u) == 0u) return 0u; // not a serial IRQ
 	if(SIO->irqMode == 2u)
 	{
@@ -293,6 +302,7 @@ void shim_sio_update_time(void)
 static void sioPostAccess(void)
 {
 	if (rfu_update(0)) requestGameIrq();
+	rfu_net_poll();
 	updateTickState();
 }
 
@@ -726,7 +736,32 @@ void shim_sio_site(u32 imm, u32 *frame, u32 spsr)
 
 	if(hdr->magic == SHIM_SITE_TABLE_MAGIC)
 	{
-		if(hdr->version == SHIM_SITE_TABLE_VERSION2)
+		if(hdr->version == SHIM_SITE_TABLE_VERSION3)
+		{
+			// Class-indexed trap: the opcode itself identifies the unique
+			// original instruction, so no runtime address lookup is needed.
+			const u32 lr = frame[13];
+			if(thumb)
+			{
+				const u32 classId = imm - SHIM_SWI_BASE;
+				if(hdr->countThumb <= SHIM_SITE_TABLE_V3_MAX_THUMB && classId < hdr->countThumb)
+				{
+					const u16 *const thumbOrig = (const u16*)(tblBase + SHIM_SITE_TABLE_V3_THUMB_OFFSET);
+					thumbExec(frame, thumbOrig[classId], (lr & ~1u) - 2u);
+				}
+			}
+			else if(hdr->countArm <= 0x10000u)
+			{
+				const u32 word = *(const volatile u32*)(uintptr_t)(lr - 4u);
+				const u32 classId = word & 0xFFFFu;
+				if(classId < hdr->countArm)
+				{
+					const u32 *const armOrig = (const u32*)(tblBase + SHIM_SITE_TABLE_V3_ARM_OFFSET);
+					armExec(frame, armOrig[classId], lr - 4u);
+				}
+			}
+		}
+		else if(hdr->version == SHIM_SITE_TABLE_VERSION2)
 		{
 			if(hdr->countThumb <= SHIM_SITE_TABLE_MAX_ENTRIES &&
 			   hdr->countArm <= SHIM_SITE_TABLE_MAX_ENTRIES)

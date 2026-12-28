@@ -79,7 +79,18 @@ typedef struct
 #define SHIM_SITE_TABLE_MAGIC 0x45544953u
 #define SHIM_SITE_TABLE_VERSION1 1u
 #define SHIM_SITE_TABLE_VERSION2 2u
+#define SHIM_SITE_TABLE_VERSION3 3u
 #define SHIM_SITE_TABLE_MAX_ENTRIES 120000u
+
+// v3 table: trap opcode encodes a class id for a unique original instruction
+// (Thumb: SWI imm 0x80..0xFF -> classes 0..127; ARM: SWI imm24 = 0x800000|class
+// -> up to 65536 classes). No address lookup at trap time, so code copied by
+// the game into IWRAM/EWRAM keeps working. Layout after the 16-byte header:
+//   +0x010: u16 thumbOrig[128]  (SHIM_SITE_TABLE_V3_MAX_THUMB classes)
+//   +0x110: u32 armOrig[countArm]
+#define SHIM_SITE_TABLE_V3_THUMB_OFFSET 0x010u
+#define SHIM_SITE_TABLE_V3_ARM_OFFSET   0x110u
+#define SHIM_SITE_TABLE_V3_MAX_THUMB    128u
 
 // Common header for v1 (probe descriptor) and v2 (scanner/generic) tables.
 typedef struct

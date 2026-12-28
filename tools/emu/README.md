@@ -34,17 +34,29 @@ comunicação wireless entre dois "consoles" virtuais.
     limpa CPSR.T), então `emu_start`/retornos usam `pc | 1` em Thumb.
   - Tempo: ciclos ≈ 1 por instrução (custo por bloco), 1232 ciclos/linha,
     228 linhas/frame, VCOUNT, flags/IRQ de VBlank e VCount match.
+  - I/O: escritas passam por hook; leituras são servidas da memória mapeada
+    sincronizada por `_io_dirty`/`_sync_io_mapped()` (sem callback de leitura
+    geral; só timers em `0x04000100..0x0400010F`). Timers 0-3 event-driven
+    (prescaler, cascade, reload, IRQ de overflow nos bits 3+ch) — usados pelo
+    Timer3 do `LinkWireless_demo` (~4,6 ms). `BitUnPack` segue o layout do
+    GBATEK (u16 srcLenBytes, u8 srcWidth, u8 dstWidth, u32 bias/bit31).
   - Bloco SIO real (`0x04000120..`): modo normal master com timer de
     transferência (8-bit 2 MHz ≈ 67 ciclos, 32-bit 256 kHz ≈ 2097 ciclos) e
     IF7 no término — é o gerador de IRQ usado pelo shim; acessos diretos da
     ROM aos registradores SIO (sites não trapados) passam por esse bloco.
   - `KEYINPUT` (teclado), `KEYCNT` (base para o canal de rede virtual),
-    DMA imediata básica, timers básicos; `screen_text()` decodifica o BG0
-    do TextStream (libgba-sprite-engine: tile = ASCII - 32) em 30×20.
+    DMA imediata básica; `screen_text()` decodifica o BG0 do TextStream
+    (libgba-sprite-engine: tile = ASCII - 32) em 30×20.
 - `shim_install.py` — replica o que o ARM11 faz com `wirelessShim=true`:
   padding do ROM (0xFF, mínimo 1 MiB, espelhado 4× se 1 MiB), scanner C
-  (`scan_sio.c`) → tabela v2 na cave (`0x09F08000`), blob em `0x09F00000`,
-  patch dos sites para `SWI 0x80` (Thumb `0xDF80`, ARM `(cond|0x0F800000)`).
+  (`scan_sio.c`, com **propagação de constantes por conjuntos de valores**:
+  instruções condicionais acumulam alternativas em vez de sobrescrever;
+  tabela de branches pendentes com 1024 entradas e sem evicção) → **tabela
+  v3 class-indexed** na cave (`0x09F08000`; cada instrução original única vira
+  uma classe codificada no próprio opcode SWI: Thumb `0xDF80|class` até 128
+  classes, ARM `imm24=0x800000|class`; fallback v2 acima de 128 classes Thumb —
+  não precisa de lookup por endereço em runtime, então código copiado para
+  IWRAM/EWRAM continua trapando), blob em `0x09F00000`.
 - `demo_driver.py` — driver de alto nível do `LinkRawWireless_demo.gba`:
   pressões de tecla, navegação de menus (`selectOption`, `selectU32`),
   comandos (0x10, 0x13, 0x19 StartHost, 0x24, 0x25 sync/async com/sem dados,
@@ -56,7 +68,7 @@ comunicação wireless entre dois "consoles" virtuais.
 ## Uso
 
 ```bash
-bash tools/emu/run_tests.sh            # todos os cenários (~15 s no WSL)
+bash tools/emu/run_tests.sh            # todos os cenários (~45 s no WSL)
 bash tools/emu/run_tests.sh -k async   # filtra por nome
 ```
 
@@ -87,13 +99,24 @@ no `while (getAsyncState()==WORKING)` antes de completar o 0x25 async.
   `rfu_model.c` chama `rfu_net_poll()` no início de `rfu_process_command()`
   (além do WAITEVENT do gpSP) para receber broadcasts/pacotes durante
   comandos de scan/status.
-- `test_wireless.py` — cenários com dois consoles virtuais (host + cliente),
-  5 testes (~40 s): descoberta por broadcast (0x16/0x19/0x1C/0x1D/0x1E →
-  `< [room0.*]`), conexão (0x1F/0x20/0x21 + host 0x1A → `SERVING p0/2` /
-  `CONNECTED p1` slot 0), dados host→cliente (0x24 + Wait 0x27 + 0x26 →
-  `[bytesH] 10`, `[data0..2]`), dados cliente→host (`[bytesC0] 4`,
-  `[data0] 000000A1`) e `0x25` async com peer conectado (cliente recebe os
-  10 bytes e ambos seguem respondendo a comandos sync).
+- `test_wireless.py` — cenários com dois consoles virtuais (host + cliente)
+  usando o `LinkRawWireless_demo.gba`, 5 testes (~17 s): descoberta por
+  broadcast (0x16/0x19/0x1C/0x1D/0x1E → `< [room0.*]`), conexão
+  (0x1F/0x20/0x21 + host 0x1A → `SERVING p0/2` / `CONNECTED p1` slot 0),
+  dados host→cliente (0x24 + Wait 0x27 + 0x26 → `[bytesH] 10`,
+  `[data0..2]`), dados cliente→host (`[bytesC0] 4`, `[data0] 000000A1`) e
+  `0x25` async com peer conectado (cliente recebe os 10 bytes e ambos seguem
+  respondendo a comandos sync).
+- `test_linkwireless.py` — **`LinkWireless_demo.gba` completo com dois
+  consoles virtuais** (~19 s): menu → host `L` (serve/broadcast) e cliente
+  `R` (search, lista `[1 online]`/gameID 32767/LinkWireless/Demo) → cliente
+  `START` → ambos entram no `messageLoop` (`Player #0 (2 total)` /
+  `Player #1 (2 total)`, `P1:!!%`, contadores iniciais `p0: 1`/`p1: 11`) →
+  `A` no cliente (`p1` 11→12 no host), `A` no host (`p0` 1→2 no cliente),
+  `A` de novo no cliente (`p1` 12→13 no host) → ACKs/`_buffer: 0 (0i, 0f)` e
+  campos `_lastAck*`/`_lastPkgId*` assentam, sem erros/timeouts nem drops.
+  Os consoles avançam em **lockstep de 1 frame** (`run_both`), como dois GBAs
+  reais rodando em paralelo.
 - `tools/link_test/rfu_link_test.c` (`make test-rfu`): teste host puro dos
   comandos RFU no `LinkChannel`/`LinkRfu` (unicast, broadcast, retry cache,
   erros, overflow de fila).
@@ -102,11 +125,10 @@ no `while (getAsyncState()==WORKING)` antes de completar o 0x25 async.
 
 - Renderização de vídeo não é desenhada (só leitura do tilemap BG0 do
   TextStream); HBlank IRQ/áudio não implementados (não usados pelo demo).
-- Timers: modelo básico sem IRQ de overflow; DMA síncrona imediata
-  (VBlank/HBlank deferidos rodam na hora).
+- DMA síncrona imediata (VBlank/HBlank deferidos rodam na hora).
 - O transporte físico no 3DS (rádio/Wi-Fi entre dois consoles) ainda não
   existe: `oaf_link.c` já inicializa o `LinkRfu` e expõe os hooks fracos
   `OAF_linkRfuTransmit`/`OAF_linkRfuId` e `OAF_linkRfuPush()` para um
   transporte real; no firmware atual o hook padrão descarta pacotes.
-- Próximo: transporte real (ou bridge dev) para o `LinkRfu`, testes com
-  `LinkWireless_demo`/outros ROMs e mais cenários multi-console.
+- Próximo: transporte real (ou bridge dev) para o `LinkRfu`, validação no
+  3DS e testes com `LinkUniversal_full`/outros ROMs.

@@ -137,20 +137,78 @@ Consequências práticas (seguir sempre):
       p/ preparar deps). Ainda falta: transporte físico (rádio/Wi-Fi) no 3DS
       — o firmware já tem os hooks (`OAF_linkRfuTransmit` fraco descarta);
       validar `LinkWireless_demo`/outros ROMs e mais cenários multi-console.
-- **Plano técnico imediato**: (a) corrigir a pilha: pilha dedicada do shim em
-  EWRAM (`SHIM_STATE_SIZE` 0x2000→0x1800; pilha 2 KiB em
-  `0x0203F800..0x0203FFFF`, topo `0x02040000`; static asserts de tamanho);
-  em `shim_entry.s` trocar `sp` para essa pilha antes de `bl shimTrapC` /
-  `bl shimIrqC` (salvando o sp antigo em `r4`, callee-saved) e restaurar
-  depois; o frame do trap (56 B) continua em `sp_svc` (`0x03007FA8..0x03007FDF`,
-  acima de `0x03007FA0`). (b) Construir ambiente virtual de testes em
-  `tools/emu/` usando **Unicorn 2.1.4** (instalado via apt:
-  `python3-unicorn`, `python3-capstone`): emulador GBA (ARM7TDMI, IRQ/SWI,
-  IO, VCOUNT/VBlank, SIO normal-mode real para o gerador de IRQ do shim,
-  BIOS HLE, teclado, leitura de tela/log), preparo de ROM idêntico ao
-  open_agb_firm (scanner C → tabela v2, patch SWI, blob na cave, vetores
-  overlay + hook SWI/IRQ), cenários automáticos do demo e depois dois
-  "consoles" virtuais + relay RFU para testar comunicação wireless.
+- **MILESTONE 28/12 ~07:40 — `LinkWireless_demo.gba` 100% em dois consoles
+  virtuais; tabela v3; scanner robusto; firmware 149.504 bytes (07:37)**:
+  - **Tabela v3 (class-indexed traps)** implementada em
+    `shim/include/shim_config.h` (`SHIM_SITE_TABLE_VERSION3=3`,
+    `V3_THUMB_OFFSET=0x10`, `V3_ARM_OFFSET=0x110`, `V3_MAX_THUMB=128`),
+    `shim/source/sio_model.c` (`shim_sio_site` lê a classe do opcode: Thumb
+    `imm-0x80`; ARM `trapWord & 0xFFFF`), `source/arm11/open_agb_firm.c`
+    (`setupRfuShimScanned` monta v3 com fallback v2 se >128 classes Thumb),
+    `tools/emu/shim_install.py` (idem) e teste host `testV3Table` em
+    `shim/test/test_host.c` (passa). Thumb: `0xDF00|(0x80+class)`; ARM:
+    `(cond|0x0F000000|0x00800000|class)`. Sem lookup por endereço em runtime:
+    isso era essencial porque o `LinkWireless_demo` copia suas ISRs/métodos
+    ARM para IWRAM (`0x03000000..`) e o código trapado precisa continuar
+    funcionando depois da cópia (o endereço em IWRAM não está na tabela).
+  - **Bug real de scanner encontrado e corrigido** (`source/arm11/scan_sio.c`):
+    o `LinkWireless_demo` falhava no host com `Accept failed (5)/(9)` porque
+    o scanner perdia sites ARM em IWRAM: (a) `ldreq r3,[r3,#0x120]`
+    (leitura de SIODATA32) após `moveq r3,#0x04000000; ldrhne r3,[r2,#...]`;
+    (b) `streq r3,[r2,#0x120]` (escrita de SIODATA32 em `LinkSPI::setData`)
+    após `moveq r2,#0x04000000; ldrne r2,=0x04000100`. Causas: merge
+    tudo-ou-nada de estados pendentes, tabela de branches com 128 slots
+    estourando (pad 1 MiB piorava: branches falsos além do ROM original
+    enchiam a tabela e evictavam estados reais) e escritas/leituras
+    condicionais sobrescrevendo/limpando o valor da outra condição. Correção
+    limpa: **conjuntos de até 4 valores possíveis por registrador** (`Regs`),
+    escritas condicionais fazem união (não sobrescrevem), leituras/escritas
+    desconhecidas condicionais preservam os valores existentes, merge de
+    pendentes é união, `PEND_SLOTS=1024`, sem evicção quando cheio, e estados
+    sem constantes não são gravados. Resultado: LinkWireless_demo 1205 sites
+    (97 classes Thumb, 17 ARM), idêntico em ROM original vs padded 1 MiB;
+    todos os 6 ROMs de referência com contagem original==padding; Python
+    continua subconjunto (missing=0). Testes sintéticos novos em
+    `tools/sio_trap/test_pending.py` (base condicional e load condicional).
+    Observação: o site `streq [r2,#0x120]` também era um bug real no 3DS
+    (o shim não veria a escrita de SIODATA32 antes do start do SPI).
+  - **Emulador** (`tools/emu/gba.py`): leituras de I/O servidas da memória
+    mapeada sincronizada por `_io_dirty`/`_sync_io_mapped` (só timers têm hook
+    de leitura), cache de custo por endereço, timers 0-3 event-driven
+    (prescaler/cascade/reload/IRQ bit 3+ch; necessários para Timer3 do
+    `LinkWireless_demo`, ~4,6 ms), `BitUnPack` corrigido (layout GBATEK),
+    `KEYCNT/KEYINPUT` ligados ao `VirtualLinkNode`. ~2-4× mais rápido.
+  - **`LinkWireless_demo.gba` funcionando 100% com dois consoles virtuais**
+    (`tools/emu/test_linkwireless.py`, 1 teste ~19 s; consoles em lockstep de
+    1 frame): menu → host `L` serve/broadcast → cliente `R` busca e lista
+    servidor (`[1 online]`, gameID 32767, game LinkWireless, user Demo) →
+    `START` no cliente → ambos entram no `messageLoop` (`Player #0 (2 total)`
+    / `Player #1 (2 total)`, `P1:!!%`, `p0: 1`, `p1: 11`) → `A` no cliente
+    (`p1` 11→12 no host), `A` no host (`p0` 1→2 no cliente), `A` no cliente
+    (`p1` 12→13 no host) → ACKs/`_buffer: 0 (0i, 0f)`/`_lastAck*` assentam,
+    sem erros/timeouts/drops (`host sent 71 recv 157`, `client sent 157
+    recv 71`, `dropped=0`, `send_err=0`). O host alterna comandos async
+    0x11/0x24/0x26 via Timer3 e o cliente 0x24/0x26; o modelo RFU/transporte
+    entrega os dados corretamente.
+  - **Suíte de testes passando**: `shim/test/run_host_test.sh` ok; `tools/emu/run_tests.sh`
+    → `test_demo.py` 6/6, `test_wireless.py` 5/5 (LinkRawWireless_demo),
+    `test_linkwireless.py` 1/1; `tools/sio_trap/run_scan_all.sh` (3 ROMs) sem
+    missing; `tools/link_test/rfu_link_test` ok.
+  - **Estado dos artefatos**: `shim/shim.bin` 13.556 bytes (07:07),
+    `open_agb_firm.firm` **149.504 bytes (07:37)** com o scanner novo e v3.
+  - **Pendente**: transporte físico/real entre consoles no 3DS. O firmware já
+    tem `LinkRfu`, comandos RFU no canal KEYCNT e os hooks fracos
+    `OAF_linkRfuId()` (retorna 1), `OAF_linkRfuTransmit()` (retorna false) e
+    `OAF_linkRfuPush()`; falta plugar um meio real. `libn3ds` não tem stack
+    Wi-Fi (só `WIFI_init`/SDIO_init stub) nem driver de IR; próximos caminhos
+    a avaliar: (1) validação no 3DS só do shim/demo single-console, (2) bridge
+    dev (PC/USB/SD?) ou (3) driver/transporte Wi-Fi/local wireless entre dois
+    3DS (grande). Antes disso, validar `LinkUniversal_full`/outros ROMs no
+    emulador e depois teste real com o usuário quando necessário.
+- **Plano técnico anterior (histórico, já concluído)**: (a) corrigir a pilha:
+  pilha dedicada do shim em EWRAM (`f429378`); (b) construir ambiente virtual
+  de testes `tools/emu/` (Unicorn 2.1.4 + Capstone 5; `101b1df`, depois rede
+  RFU `7c53182`, v3/scanner/timers `LinkWireless_demo` no commit seguinte).
 
 ---
 
