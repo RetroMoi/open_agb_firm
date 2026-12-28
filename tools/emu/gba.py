@@ -490,6 +490,29 @@ class Gba:
     # ------------------------------------------------------------------
     # Sleep (Halt / IntrWait / VBlankIntrWait)
     # ------------------------------------------------------------------
+    def _bios_push(self, sp, words):
+        """Write `words` (lowest address first) below sp; returns the new sp."""
+        sp2 = sp - 4 * len(words)
+        if words:
+            self.uc.mem_write(sp2, struct.pack('<%dI' % len(words), *words))
+        return sp2
+
+    def _leave_sleep(self):
+        """Undo the BIOS SWI/system stack frames pushed by _enter_sleep()."""
+        uc = self.uc
+        s = self.sleep
+        if s is None:
+            return
+        # SYSTEM stack: swi_vector's {r2, lr} + IntrWait's {r4, lr}.
+        uc.reg_write(UC_ARM_REG_SP, s['sp_sys'])
+        # SVC stack: BIOS swi_vector's 16-byte frame. It is banked while the
+        # CPU runs in SYSTEM mode, so switch to SVC to restore it and back.
+        cur_cpsr = uc.reg_read(UC_ARM_REG_CPSR)
+        uc.reg_write(UC_ARM_REG_CPSR, (cur_cpsr & ~0x1F) | 0x13)
+        uc.reg_write(UC_ARM_REG_SP, s['sp_svc'])
+        uc.reg_write(UC_ARM_REG_CPSR, cur_cpsr)
+        self.sleep = None
+
     def _handle_sleep_at_pc(self, addr):
         uc = self.uc
         s = self.sleep
@@ -499,7 +522,7 @@ class Gba:
             if (self.ifbios & s['flags']) == s['flags']:
                 self.ifbios &= ~s['flags']
                 self._sync_ifbios()
-                self.sleep = None
+                self._leave_sleep()
                 return  # let the block after the SWI execute
             # Wait for the next enabled interrupt, deliver it (IME forced 1
             # by IntrWait), and come back here after the IRQ handler returns.
@@ -531,7 +554,7 @@ class Gba:
                 if not ok:
                     raise RuntimeError('Halt timeout (IE=0x%04X IF=0x%04X)'
                                        % (self.ie, self.if_))
-            self.sleep = None
+            self._leave_sleep()
             if self._can_deliver_irq():
                 self._inject_irq(addr)
             return
@@ -658,9 +681,34 @@ class Gba:
         # Thumb callers and write CPSR (mode/T) afterwards.
         thumb = bool(spsr & 0x20)
         target = (lr & ~1) if thumb else lr
+
+        # Model the real GBA BIOS stack frames that stay live while the SWI
+        # handler waits (swi_vector at 0x140 runs in SYSTEM mode and keeps
+        # 16 bytes on sp_svc: 0x03007FD0..0x03007FDF). IRQ handlers executed
+        # during VBlankIntrWait/Halt run with that frame in place, so stack
+        # overflows in the IRQ/trap path behave like real hardware.
+        sp_svc = uc.reg_read(UC_ARM_REG_SP)          # currently in SVC mode
+        r11 = uc.reg_read(UC_ARM_REG_R11)
+        r12 = uc.reg_read(UC_ARM_REG_R12)
+        lr_svc = uc.reg_read(UC_ARM_REG_LR)
+        # push {r11, r12, lr}; stmdb sp!, {spsr}  -> [spsr, r11, r12, lr]
+        sp_svc_new = self._bios_push(sp_svc, [spsr, r11, r12, lr_svc])
+        uc.reg_write(UC_ARM_REG_SP, sp_svc_new)
+
         uc.reg_write(UC_ARM_REG_PC, target | (1 if thumb else 0))
-        uc.reg_write(UC_ARM_REG_CPSR, spsr)
-        self.sleep = {'kind': kind, 'pc': target, 'flags': flags}
+        uc.reg_write(UC_ARM_REG_CPSR, spsr)          # caller mode (SYSTEM)
+
+        # swi_vector pushes {r2, lr} on the SYSTEM stack and IntrWait pushes
+        # {r4, lr}; Halt only pushes {r2, lr}.
+        sp_sys = uc.reg_read(UC_ARM_REG_SP)
+        r2 = uc.reg_read(UC_ARM_REG_R2)
+        sys_words = [r2, lr_svc]
+        if kind == 'intrwait':
+            sys_words = [uc.reg_read(UC_ARM_REG_R4), lr_svc] + sys_words
+        sp_sys_new = self._bios_push(sp_sys, sys_words)
+        uc.reg_write(UC_ARM_REG_SP, sp_sys_new)
+        self.sleep = {'kind': kind, 'pc': target, 'flags': flags,
+                      'sp_sys': sp_sys, 'sp_svc': sp_svc}
         uc.emu_stop()
 
     # ------------------------------------------------------------------

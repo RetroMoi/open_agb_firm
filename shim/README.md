@@ -5,13 +5,16 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
 `OAFLRFU1` + tabela de sites. Implementa:
 
 - **Entrada SWI** (`source/shim_entry.s`, ARM em `0x09F00020`):
-  - `imm < 0x80`: chamada de BIOS → salta para `0x140` sem tocar regs/LR/SPSR.
-  - `imm >= 0x80`: site de trap; salva `r0-r12` e chama
-    `shimTrapC(imm, frame, spsr)` (que extrai a classe/original da tabela);
-    restaura e retorna com `movs pc, lr`.
-  - A entrada de IRQ (`.Lirq`) chama `shimIrqC()`; retorno 0 encaminha para o
-    dispatcher da BIOS (`0x128`), 1 engole o tick. O handler C também entrega
-    IF7 one-shot e mantém o relógio/rede RFU vivos em IRQs normais.
+  - `imm < 0x80`: chamada de BIOS → salta para `0x140` sem tocar regs/LR/SPSR
+    (só um par temporário `{r0,r1}` de 8 B na pilha SVC, logo restaurado).
+  - `imm >= 0x80`: site de trap; monta o frame `r0-r12, lr` na pilha dedicada
+    do shim (EWRAM) e chama `shimTrapC(frame, spsr)` (que extrai a
+    classe/original da tabela); restaura os resultados do frame e retorna com
+    `movs pc, lr`.
+  - A entrada de IRQ (`.Lirq`) salva `r2-r12, lr` na pilha do shim e chama
+    `shimIrqC()`; retorno 0 encaminha para o dispatcher da BIOS (`0x128`), 1
+    engole o tick. O handler C também entrega IF7 one-shot e mantém o
+    relógio/rede RFU vivos em IRQs normais.
 - **Modelo SIO virtual** (`source/sio_model.c`):
   - Shadow de `SIODATA32` (0x120), `SIOCNT` (0x128), `SIODATA8` (0x12A),
     `RCNT` (0x134); reads/writes word/half/byte.
@@ -50,11 +53,19 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   preguiçosamente pelo magic `"SHIM"` (re-inicializa se algum
   `RegisterRamReset` limpar a EWRAM). Os 2 KiB seguintes
   (`0x0203F800..0x0203FFFF`, topo `0x02040000`) são a **pilha dedicada do
-  shim**: `shim_entry.s` troca `sp` para ela antes de chamar C em `.Ltrap` e
-  `.Lirq` (guardando o `sp` antigo em `r4`) e restaura depois — assim a pilha
-  SVC do GBA (só 64 B) e a pilha IRQ ativa (frame do BIOS + dispatcher do
-  jogo) nunca são sobrescritas por traps executados dentro de ISRs. O blob
-  não tem `.data`/`.bss` (o Makefile falha se aparecer algum).
+  shim**: `shim_entry.s` guarda apenas o par `{r0,r1}` (8 B) na pilha de
+  exceção corrente e passa `sp` para a pilha do shim antes de salvar o resto
+  em `.Ltrap`/`.Lirq`, restaurando `sp_svc`/`sp_irq` exatamente ao valor de
+  entrada antes de retornar/encaminhar. Isso é essencial porque o dispatcher
+  SWI real da BIOS (`0x140`) fica em modo SYSTEM com **16 B ocupados em
+  `sp_svc`** (`0x03007FD0..0x03007FDF`) durante `IntrWait`/`VBlankIntrWait`
+  (e `Halt`), e o vetor IRQ da BIOS (`0x128`) empilha 24 B em `sp_irq`
+  (`0x03007F88..0x03007F9F`) em volta do handler do jogo. Um frame de trap
+  de 56 B em `sp_svc` desceria até `0x03007F98` e sobrescreveria `r12`/`lr`
+  salvos pelo vetor IRQ da BIOS, corrompendo o retorno da IRQ (era a causa do
+  travamento pós-conexão no 3DS real quando o jogo fica em `VBlankIntrWait`
+  com a sessão ativa). O blob não tem `.data`/`.bss` (o Makefile falha se
+  aparecer algum).
 - **Cave**: blob em `0x09F00000` (máx 0x8000 bytes; atual ~13 KiB), tabela
   de sites em `0x09F08000`. O firmware gera **v3 (class-indexed)**: header
   `SITE` version=3, countThumb, countArm; `u16 thumbOrig[128]` em `+0x10` e
@@ -103,6 +114,8 @@ wsl -d Ubuntu -u root -- bash /mnt/c/Users/santa/open_agb_firm/shim/test/run_hos
   de rede são `12 + plen` bytes (header de 12 + payload real, sem padding).
   Desempenho/temporização do IR físico (colisões, ruído, latência I2C real)
   só podem ser avaliados em dois 3DS reais.
-- `rfu_net_poll()` é chamado no início dos comandos RFU e no handler de IRQ
-  comum; jogos que nunca acessam SIO/RFU não geram tráfego de rede (só o
-  probe inicial de INFO, com backoff de 0,5 s se o canal não responder).
+- `rfu_net_poll_cmd()` é chamado no início dos comandos RFU e o poll periódico
+  em `sioPostAccess()` (traps) e no caminho de tick/WAITEVENT; o handler de
+  IRQ comum só atualiza o relógio. Jogos que nunca acessam SIO/RFU não geram
+  tráfego de rede (só o probe inicial de INFO, com backoff de 0,5 s se o
+  canal não responder).

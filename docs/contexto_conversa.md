@@ -372,6 +372,57 @@ Consequências práticas (seguir sempre):
       (`Player #0 (2 total)` / `Player #1 (2 total)`, `p0/p1`), incrementos
       com A (`p1` 11→12→13, `p0` 1→2), ACKs assentando, estabilidade por
       dezenas de segundos e teste com 3 consoles.
+  - **TRAVAMENTO PÓS-CONEXÃO DIAGNOSTICADO E CORRIGIDO (28/12 ~10:40)**:
+    - Sintoma real: após `START` no cliente e `Connection accepted!` no host,
+      ambos congelam — host em `Connection accepted!`, cliente em
+      `Connected! 1. Waiting for server...` — e não saem mais disso.
+    - **Causa raiz**: o dispatcher SWI real da BIOS do GBA (`swi_vector` em
+      `0x140`) roda o handler em modo SYSTEM e mantém **16 bytes ocupados em
+      `sp_svc`** (`0x03007FD0..0x03007FDF`) durante todo o
+      `IntrWait`/`VBlankIntrWait` (que é o ponto em que o loop principal fica
+      parado esperando VBlank). O vetor IRQ real da BIOS (`0x128`) empilha
+      `{r0-r3,r12,lr}` em `sp_irq` (`0x03007F88..0x03007F9F`). O handler de
+      IRQ do jogo (libugba) executa traps SIO (SWI imm>=0x80) dentro da IRQ;
+      no shim antigo o trap empilhava `{r0-r12,lr}` (56 B) em `sp_svc`
+      partindo de `0x03007FD0` → frame em `0x03007F98..0x03007FCF` →
+      **sobrescrevia os 8 bytes em `0x03007F98..0x03007F9F` do frame do vetor
+      IRQ da BIOS (r12/lr salvos)**. Ao retornar da IRQ, `ldmfd ...; subs
+      pc, lr, #4` pulava para um LR corrompido → CPU do GBA travava/crashava.
+      - Antes da conexão isso não ocorria: no menu/servindo, o loop principal
+        está em busy-wait (sem SWI de BIOS ativo durante as IRQs) ou a sessão
+        ainda não gera traps dentro de IRQ; o travamento acontece exatamente
+        no primeiro `VBlankIntrWait()` com sessão ativa (host em
+        `messageLoop()`, cliente no `while (!isConnected())`), e por isso os
+        dois congelam juntos. O emulador não pegava porque o HLE do SWI
+        `0x140` não ocupava os 16 B em `sp_svc` nem os 8 B (`{r2,lr}`) em
+        `sp_sys`.
+    - **Correção (`shim/source/shim_entry.s`)**: o frame do trap agora é
+      montado inteiro na pilha dedicada do shim em EWRAM
+      (`SHIM_STACK_TOP=0x02040000`); em `sp_svc`/`sp_irq` fica apenas um par
+      temporário `{r0,r1}` (8 B), restaurado antes de retornar/encaminhar
+      (cabe sempre: `sp_svc` tem 64 B, a BIOS usa 16 B durante `IntrWait`).
+      Os resultados do trap (inclusive mudanças em `r0`/`r1`) são copiados de
+      volta para o par e restaurados; `sp_svc`/`sp_irq` voltam exatamente ao
+      valor de entrada. A entrada de IRQ também salva `r2-r12,lr` na pilha do
+      shim (não consome a pilha IRQ de 160 B).
+    - **Emulador (`tools/emu/gba.py`)**: `_enter_sleep`/`_leave_sleep` agora
+      modelam os frames reais do dispatcher SWI da BIOS durante
+      `IntrWait`/`VBlankIntrWait`/`Halt` (16 B em `sp_svc`; 8 B + 8 B em
+      `sp_sys` no IntrWait / 8 B no Halt). Com isso o shim antigo
+      (`shim_old_before_stackfix.bin`, 13.676 B) reproduz exatamente o
+      travamento real no emulador: `test_linkwireless`/`test_ir_wireless`
+      param em `Connection accepted!` / `Connected! 1. Waiting for server...`
+      com `UC_ERR_INSN_INVALID at pc=0x0400010C` (retorno de IRQ corrompido).
+      Com o shim corrigido passam todos: host/emulador `6/6`, `5/5`, `1/1`,
+      IR `1/1`; host tests do shim e `tools/link_test` (`rfu`/`ir`) ok.
+    - **Artefatos**: `shim/shim.bin` **13.772 bytes**; firmware
+      `open_agb_firm.firm` **161.792 bytes (28/12 10:41:50)**, SHA-256
+      `137ECFADD3140A9BC026975824ED36147B13E19C2F8BA7E292CEC83E7DEFF64F`.
+    - **Pendente no hardware**: repetir o teste com este firmware; o esperado
+      é que, após `START` no cliente e `Connection accepted!` no host, ambos
+      entrem no `messageLoop` (`Player #0 (2 total)` / `Player #1 (2 total)`,
+      `p0: 1`, `p1: 11`) e os contadores sincronizem com A (`p1` 11→12→13,
+      `p0` 1→2, `_buffer: 0 (0i, 0f)`), sem travar.
   - **Validação física pendente (requer usuário)**: copiar
     `open_agb_firm.firm` para o SD (backup do anterior), config
     `[advanced] wirelessShim=true` (implica `linkChannel=true`) e

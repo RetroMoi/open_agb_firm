@@ -27,7 +27,14 @@ wireless entre dois "consoles" virtuais e o transporte IR real do firmware
     `0x03007FF8`, IME forçado a 1, limpa flags ao retornar), `Div/DivArm`,
     `Sqrt`, `ArcTan/ArcTan2`, `CpuSet/CpuFastSet`, `BitUnPack`, `LZ77`,
     `RL`, `Diff8/16`, `SoundBias`, etc.; IRQ dispatcher `0x128` é o código
-    real da BIOS (`stmfd/inr pc,[0x03FFFFFC]/subs pc,lr,#4`).
+    real da BIOS (`stmfd/ldr pc,[0x03FFFFFC]/subs pc,lr,#4`). Durante o sleep
+    de `IntrWait`/`VBlankIntrWait`/`Halt` o HLE modela os frames reais do
+    dispatcher SWI da BIOS (`swi_vector` 0x140): 16 B em `sp_svc` (fica em
+    `0x03007FD0`) e 8 B (`push {r2,lr}`) + 8 B (`push {r4,lr}` do IntrWait)
+    em `sp_sys`; assim traps executados por ISRs durante o `VBlankIntrWait`
+    enxergam o mesmo espaço de pilha do hardware (um frame de trap em
+    `sp_svc` que invada `0x03007F98..0x03007F9F` corrompe o frame do vetor
+    IRQ da BIOS e quebra o retorno da IRQ, como no 3DS real).
   - Exceções: SWI via `UC_HOOK_INTR` (modo SVC, LR_svc = retorno par,
     SPSR_svc = CPSR antigo, PC = 0x08); IRQ por bloco (modo IRQ, LR_irq =
     pc+4, SPSR_irq = CPSR, PC = 0x18) quando `IE & IF & IME` e I=0.
@@ -76,8 +83,14 @@ bash tools/emu/run_tests.sh -k async   # filtra por nome
 Validação de regressão do fix de pilha: com o shim de `72bac6e` (sem pilha
 dedicada) o cenário `async_025_no_data` falha no emulador com
 `UC_ERR_INSN_INVALID` em modo IRQ (retorno do ISR corrompido); com o shim
-atual (`f429378`) passa. O shim de `6e07384` (sem tick no ISR) trava o demo
-no `while (getAsyncState()==WORKING)` antes de completar o 0x25 async.
+atual passa. O shim de `6e07384` (sem tick no ISR) trava o demo no
+`while (getAsyncState()==WORKING)` antes de completar o 0x25 async. Com o
+modelo de pilhas do BIOS acima, o shim anterior ao fix de frame de trap na
+pilha do shim (commit que moveu o frame para EWRAM) falha
+`linkwireless_demo` e `linkwireless_ir` exatamente no ponto do 3DS real:
+host congela em `Connection accepted!`, cliente em `Connected! 1. Waiting for
+server...` e o Unicorn acusa `UC_ERR_INSN_INVALID` em `pc=0x0400010C`
+(retorno de IRQ corrompido pelo frame do trap sobre `0x03007F98..9F`).
 
 ## Rede wireless (RFU sobre o canal KEYCNT) e dois consoles virtuais
 
