@@ -120,6 +120,45 @@ Plano aprovado (W0..W6), detalhado na conversa de 29/12:
   repositório). Testes host: `bash tools/wifi/run_tests.sh` roda extrator +
   `test_rfu_udp.c` (PASS).
 
+### Progresso W2 (29/12) — núcleo AR6014 no libn3ds + teste com chip virtual
+
+- `libraries/libn3ds` (branch `oaf-wireless-probe`, commit `e17e140`):
+  - `include/arm11/drivers/wifi/wifi_bus.h`: abstração SDIO (cmd52 R/W,
+    cmd53 R/W byte/bloco, delayMs, nowMs).
+  - `ar6014.h` + `ar6014_bmi.c`: motor BMI independente de hardware
+    (target info, `BMI_WRITE_MEMORY`/`EXECUTE`/`LZ_STREAM_START`/`LZ_DATA`,
+    `BMI_DONE`; stub em 0x524C00/0x527000 + execute no espelho, main type4 via
+    LZ em 0x524C00, stubdata reescrito, database em 0x53FE18, `HI+0x18`,
+    `HI+0x6C=0x80`, `HI+0x74=0x63`, desabilita ints antes do DONE).
+  - `ar6014_htc.c`: HTC framing 6 B + padding 128, escrita estilos BYTE/BLOCK/
+    CMD52 (fallback no connect de serviço), leitura por RX lookahead/FIFO,
+    trailer de créditos (`HTC_REC_CREDIT`), `CONNECT_SERVICE` p/ WMI control
+    (0x100) + 4 data services (0x101..0x104, flags 0x0005), `SETUP_COMPLETE`,
+    espera `WMI_READY` (MAC/fwVersion, créditos). `ar6014WmiStart()` cobre
+    HTC_READY→WMI_READY.
+  - `sdio.c` (reescrito): host SDIO polled PIO no TMIO controller 2
+    (`0x10122000`), 1-bit a 523 kHz (divisor 0x20), init estilo bare-metal
+    verificado (soft reset, IRM=máscara total, OPT 0x40E9|1-bit, DATA16 FIFO
+    16-bit), CMD5/CMD3/CMD7, enable func1 (CCCR 0x02/0x03), FBR 128 B
+    (0x110/0x111), CCCR 0x04=0x03, CMD52/CMD53 byte/bloco por FIFO 16-bit com
+    timeouts e recuperação; `wifi.c`: `WIFI_init()` (CFG11_WIFICNT bit0,
+    GPIO_WIFI_IFACE_SEL=0, pulso de reset 100/400 ms, SDIO init, LED),
+    `WIFI_getBus()`. Ainda NÃO chamado pelo boot/transporte (entra no W4);
+    compila no firmware release ARM11 sem warnings; `arm11/Makefile` ganhou
+    `-mno-unaligned-access` (ARM11 roda com SCTLR.U=0; evita halfword stores
+    desalinhados gerados pelo GCC em estruturas de protocolo).
+- Host test `tools/wifi/test_ar6014_boot.c`: chip AR6014 virtual atrás do
+  `WifiBus` (FIFO RX/TX, BMI, HTC_READY, respostas de connect, WMI_READY,
+  memória do target); valida boot completo + `ar6014WmiStart()` (versão BMI
+  0x2300006F/type 2, patches em HI/DB, stubcode, LZ, MAC/fwVersion, 4 data
+  services, 6 frames HTC TX, estilo BYTE) e timeout de WMI_READY
+  (`lastError=23`). PASS (`all AR6014 boot/HTC host tests passed`), junto com
+  extrator e `test_rfu_udp` em `tools/wifi/run_tests.sh`.
+- **Gate físico W2 ainda pendente** (precisa do usuário, mas será agrupado
+  com o W3/W4 num único teste de firmware quando o caminho virtual estiver
+  completo): confirmar enumeração SDIO, upload BMI e `WMI_READY` no Old 3DS,
+  3DS XL e New 3DS XL.
+
 ---
 
 ## 0. Diretriz atual do usuário (2026-12-28) — prioridade máxima
