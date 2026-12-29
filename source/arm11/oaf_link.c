@@ -21,6 +21,8 @@
 #include "arm11/link_channel.h"
 #include "arm11/rfu_ir.h"
 #include "arm11/rfu_transport.h"
+#include "arm11/oaf_wifi.h"
+#include "arm11/config.h"
 #include "arm11/drivers/lgy11.h"
 #include "arm11/drivers/performance_monitor.h"
 #include "arm11/drivers/timer.h"
@@ -56,6 +58,9 @@ static volatile bool g_stop = false;
 static volatile bool g_running = false;
 static volatile u32 g_core1Loops = 0;
 static bool g_diagEnabled = false;
+static bool g_useWifiTransport = false;
+
+static volatile u32 g_oafActiveWifi = 0;
 
 // Transport TX hook: called from core 1 when the GBA sends an RFU packet.
 // Enqueues into the IR transport TX queue (non-blocking); the RFU protocol
@@ -136,7 +141,21 @@ static void linkCore1Main(void)
 	__setPmnc(PM_CCNT_RST | PM_CCNT_NODIV | PM_EN);
 	linkChannelInit(ch, FRAME_TIMEOUT, &g_rfu);
 	linkChannelSetInfoFlags(ch, g_diagEnabled ? LINK_INFO_FLAG_SHIM_DIAG : 0u);
-	(void)rfuTransportInit(&g_transport, &g_irTransportOps, NULL, g_rfu.id, rfuDeliver, NULL);
+	// Wi-Fi is the preferred backend when it was prepared on core 0; if its
+	// transport init still fails, fall back to IR so the shim stays usable.
+	bool wifiActive = false;
+	const RfuTransportOps *ops = &g_irTransportOps;
+	if(g_useWifiTransport)
+	{
+		ops = OAF_wifiTransportOps();
+		wifiActive = true;
+	}
+	if(!rfuTransportInit(&g_transport, ops, NULL, g_rfu.id, rfuDeliver, NULL) && wifiActive)
+	{
+		wifiActive = false;
+		(void)rfuTransportInit(&g_transport, &g_irTransportOps, NULL, g_rfu.id, rfuDeliver, NULL);
+	}
+	g_oafActiveWifi = wifiActive ? 1u : 0u;
 
 	while(!g_stop)
 	{
@@ -167,6 +186,8 @@ static void linkCore1Main(void)
 	}
 
 	rfuTransportShutdown(&g_transport);
+	if(wifiActive) OAF_wifiShutdown();
+	g_oafActiveWifi = 0;
 	// Give the keys back.
 	lgy11->pad_val = ~g_pressed;
 	lgy11->pad_sel = g_inputSelect;
@@ -183,6 +204,10 @@ void OAF_linkInit(const u16 inputSelect, const bool diagEnabled)
 	g_stop        = false;
 	g_running     = true;
 	g_diagEnabled = diagEnabled;
+	g_useWifiTransport = (g_oafConfig.wirelessShim &&
+	                      g_oafConfig.wirelessTransport == OAF_WIRELESS_TRANSPORT_WIFI &&
+	                      OAF_wifiIsPrepared());
+	g_oafActiveWifi = 0;
 	linkRfuInit(&g_rfu, OAF_linkRfuId(), OAF_linkRfuTransmit, NULL);
 	__systemBootCore1(linkCore1Main);
 }
@@ -229,6 +254,8 @@ void OAF_linkGetDiag(OafLinkDiag *const out)
 	out->irIrqCount      = g_ir.irqCount;
 	out->shimDiagValid   = g_channel.diagValid ? 1u : 0u;
 	out->shimDiag        = g_channel.diag;
+	out->wirelessTransport = g_oafActiveWifi ? 1u : 0u;
+	OAF_wifiGetDiag(&out->wifi);
 }
 
 void OAF_linkSetInputState(const u16 pressed)

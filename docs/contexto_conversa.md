@@ -159,6 +159,145 @@ Plano aprovado (W0..W6), detalhado na conversa de 29/12:
   completo): confirmar enumeração SDIO, upload BMI e `WMI_READY` no Old 3DS,
   3DS XL e New 3DS XL.
 
+### Progresso W3 (29/12) — WMI/dados, WPA2-PSK, IPv4 mínima e estação AR6014
+
+- `libraries/libn3ds` (branch `oaf-wireless-probe`, commit `679fdf7`) e
+  superprojeto (`1ca17a5`, testes host):
+  - `ar6014_wmi.c`: envio WMI com créditos (`ar6014WmiSend`, flags
+    NEED_CREDITS quando restam <=2), poll/dispatch HTC (`ar6014WmiPoll`,
+    `ar6014HtcDispatch`) para eventos WMI (ep controle, u16 id LE) e dados
+    802.3 LLC/SNAP com prefixo NWM de 2 B convertidos para Ethernet II;
+    `ar6014DataSend` (Ethernet II → prefixo NWM 00 00 + 802.3 + LLC/SNAP, BE).
+    O TX HTC usa buffer estático próprio (RX fica em `htcRxBuf`).
+  - `wifi_crypto.c`: SHA-1/HMAC-SHA-1/PBKDF2-HMAC-SHA1/PRF-384/AES-128
+    (bloco)/RFC 3394 wrap/unwrap. `test_crypto.c` PASS (vetores FIPS/RFC2202/
+    WPA, PRF conferido em Python; bug de shift UB no wrap corrigido).
+  - `wifi_net.c`: cliente DHCP (DISCOVER/OFFER/REQUEST/ACK, broadcast flag,
+    5 tentativas/2 s, timeout), ARP (cache 8/TTL 120 s, request 1 s, reply a
+    pedidos para nosso IP, aprendizado por IP de entrada), IPv4+UDP TX/RX com
+    checksums, `wifiNetUdpSend`/`Broadcast`, callback de payload UDP, stats.
+    `test_wifi_net.c` PASS.
+  - `wifi_wpa.c`: lado suplicante WPA2-PSK (EAPOL-Key descritor RSN v2,
+    HMAC-SHA1-128): M1→PTK via PRF-384 (endereços/nonces ordenados por
+    min/max) e M2 com RSN IE (variantes caps 0x0000/0x000C/omitida); M3 com
+    verificação de MIC (cópia com MIC zerado), ANonce igual ao M1, unwrap
+    AES da GTK (KDE 0xDD 00-0F-AC 01) e M4; `wifiWpaBuildAddKey` gera os
+    45 B do `WMI_ADD_CIPHER_KEY` (pairwise/group, keyop=3). `test_wpa.c` PASS
+    (vetores Python independentes, MIC inválido, senha errada após 3 M1s).
+  - `wifi_station.c`: máquina de estados bloqueante no bring-up: scan 13
+    canais (SET_POWER_MODE, SET_PROBED_SSID, SET_SCAN_PARAMS,
+    SET_CHANNEL_PARAMS, SET_BSS_FILTER ALL, START_SCAN; BSSINFO parse de
+    SSID/caps/privacidade/RSN CCMP+PSK+grupo TKIP/CCMP; drain/fallback p/ 16
+    BSS), seleção pelo SSID+RSSI, connect aberto ou WPA2 com BSSID/canal
+    fixos, EAPOL 4 vias, instalação das chaves (pausa 100 ms antes), DHCP;
+    depois `wifiStationService` bombeia RX, e `wifiStationUdpSend/Broadcast`
+    expõem a rede. `test_station.c` PASS com chip+AP virtuais para rede aberta
+    e WPA2 (M2/M3/M4, PTK/GTK conferidos, DHCP, UDP RX/unicast/broadcast).
+  - Arquivos de teste: `tools/wifi/test_crypto.c`, `test_wifi_net.c`,
+    `test_wpa.c`, `test_station.c`; `run_tests.sh` roda todos.
+
+### Progresso W4 (29/12) — integração no firmware + HAL Wi-Fi↔RFU/UDP
+
+- `source/arm11/wifi_rfu.c` + `include/arm11/wifi_rfu.h` (portátil): fila RX
+  de 16 datagramas UDP (`WIFI_RFU_RX_QUEUE`, overflow conta `rxDropped`),
+  HAL `RfuUdpHwOps` sobre `WifiStation` (recv/nowMs/send unicast/broadcast),
+  `wifiRfuPoll` chama `wifiStationService(nowMs)` e `rfuUdpPoll`; shutdown
+  desliga callback da estação. `tools/wifi/test_wifi_rfu.c` PASS com duas
+  estações simuladas (broadcast/fallback/unicast/eco/fila cheia).
+- `source/arm11/oaf_wifi.c` + `include/arm11/oaf_wifi.h`:
+  - `OAF_wifiPrepare()` roda no **core 0** depois de `LGY_prepareGbaMode` e
+    antes de `OAF_linkInit`/core1 (evita travar o canal KEYCNT do GBA durante
+    upload/scan/associação): valida config (`wifiSsid` 1..32; senha 8..63 se
+    WPA2; `wifiSecurity=open` força senha vazia), carrega blobs via
+    `wifiFwLoad`, `WIFI_init`, `ar6014Init/SetFirmware`, `ar6014Boot`
+    (libera heap dos blobs em seguida), `ar6014WmiStart`, `wifiStationConnect`
+    (porta 47800, callback UDP associado só no transporte), e por fim
+    `wifiSdioFastClock()`. Em falha: `WIFI_deinit`, estágio/erro textual em
+    `g_error`/`OafWifiDiag` (estágios 1 config, 2 fw, 3 init, 4 boot, 5 WMI,
+    6 estação).
+  - Backend `RfuTransportOps` (`OAF_wifiTransportOps`): init liga timer
+    privado do core 1 (prescaler 134 → ~1 MHz, 1000 ticks/ms, extensão de
+    wrap em 32 bits) para `nowMs`, chama `wifiRfuInit`; send → `wifiRfuSend`;
+    poll → `wifiRfuPoll`; shutdown → `wifiRfuShutdown`; `OAF_wifiShutdown`
+    desliga o Wi-Fi no fim do core 1.
+  - `OAF_wifiGetDiag`: snapshots de AR6014 (stage/erro/busErrors/fw/credits),
+    estação (stage/erro/eventos/bss/link/WPA m1/m3/mic/gtk), rede (IP/mask/gw/
+    MAC/tx/rx/dhcp/arp), RFU/UDP (tx unicast/broadcast/fallback/erros/rx/own/
+    bad/qdrop/polls) e SDIO (divisor/erros/timeouts).
+- `include/arm11/config.h` + `source/arm11/config.c`: `[advanced]`
+  `wirelessTransport=ir|wifi` (padrão ir), `wifiSsid`, `wifiPassword`,
+  `wifiSecurity=auto|open|wpa2`, `wifiFirmwareType=auto|1|4|5`; parser
+  `copyConfigString` com NUL garantido; defaults no `DEFAULT_CONFIG`.
+- `source/arm11/oaf_link.c`/`.h`: escolhe backend Wi-Fi quando
+  `wirelessShim && wirelessTransport=wifi && OAF_wifiIsPrepared()`; se
+  `rfuTransportInit` falhar no Wi-Fi, refaz com `g_irTransportOps` (fallback
+  IR automático). `g_oafActiveWifi` indica backend ativo no diag; shutdown do
+  Wi-Fi ao sair do loop do core 1.
+- `source/arm11/open_agb_firm.c`: chama `OAF_wifiPrepare()` no boot quando
+  configurado; `boot_debug.txt` ganhou linha `wifi ...` (prepared/active/
+  errorStage/erro/fwMainSize/ar.st/arErr/busErr/st/stErr/ip/sdclk/erros);
+  `ir_debug.txt` (buffer 2048) ganhou linhas `wifi transport`, `wifi.st`,
+  `wifi.net`, `wifi.udp`.
+- `libraries/libn3ds`:
+  - `ar6014_htc.c`: `ar6014HtcRecv(timeout < tick)` não dorme mais 10 ms em
+    poll não-bloqueante (`wifiStationService` chama `ar6014WmiPoll(0)` no
+    loop ocioso do core 1).
+  - `sdio.c`/`sdio.h`: `wifiSdioFastClock()` testa divisores 0x01/0x02/0x04/
+    0x08 (16,8..2,1 MHz) comparando CCCR revision/bus interface/card
+    capability/FBR1 (0x00/0x07/0x08/0x110/0x111) com o clock lento (523 kHz),
+    espera 10 ms por troca; erro/timeout de comando ou erro de dados volta
+    para 0x20 (523 kHz). `WifiSdioStats.clockDiv` expõe o divisor. Chamado ao
+    fim de `OAF_wifiPrepare` (boot/join ficam em 523 kHz).
+- **Endurecimento para hardware (revisão factual na referência AR6014/WMI,
+  sem copiar código GPL-2.0)**:
+  - `ar6014_wmi.c`: RX de dados aceita 802.3+LLC/SNAP **e** Ethernet II já
+    pronto; eventos grandes em endpoint de dados só são aceitos com id
+    `0x1001..0x103F` e info bits 7:6 = 2.
+  - `ar6014_htc.c`: limpa bits latentes de `HIF_ERROR_INT_STATUS` antes do
+    HTC_READY; leitura de frame HTC usa CMD52 byte a byte quando o barramento
+    está em 523 kHz (`WifiBus.slowClock`, caminho de boot/join) e CMD53 em
+    bloco no clock rápido; `ar6014HtcRecv(0)` não dorme.
+  - `sdio.c`: `wifiSdioFastClock()` com escada 0x01/0x02/0x04/0x08 (16,8 a
+    2,1 MHz), verificação da assinatura CCCR (0x00/0x07/0x08/0x110/0x111)
+    contra 523 kHz, 10 ms de settle; qualquer erro/timeout de comando ou erro
+    de dados cai para 523 kHz (`clockDiv` no diag). Chamado depois do join;
+    boot/associação ficam em 523 kHz.
+  - `wifi_station.c`: scan 13 canais com timeout 15 s e fallback automático
+    para 11 canais (US) em CMDERROR/recusa/silêncio (também aceita resultados
+    parciais se SCAN_COMPLETE sumir); RSN IE: pairwise omitido = CCMP, grupo
+    omitido = CCMP; `WMI_CONNECT` tenta 2× fixado (canal+BSSID+flag 0x08) e
+    1× sem fixar, com `WMI_DISCONNECT` entre tentativas; WPA2 tenta até 3
+    associações com variantes de RSN IE 0/1/2 (nonce novo por tentativa),
+    timeout de handshake 8 s; instalação de chave com retry; grupo TKIP com
+    troca das metades de MIC (`wifiWpaBuildAddKey`).
+  - `wifi_wpa.c`: M4 passa a ecoar o replay counter do M3 (o AP incrementa
+    1→2); teste WPA atualizado com vetor Python independente para replay 2 e
+    para a troca TKIP.
+  - `wifi_net.c`: aceita OFFER/ACK DHCP unicast para o `yiaddr` antes de o
+    cliente ter IP (flag broadcast ignorado pelo servidor), além de broadcast.
+    Teste novo em `test_wifi_net.c`.
+  - `wifi_fw.c`: `wifiFwLoad(fw, requestedType, ...)` carrega sempre
+    `main_type4.bin` (obrigatório) e só carrega `main_type1/5.bin` se pedido
+    (`wifiFirmwareType=1|5`), reduzindo o pico de heap no boot (~42 KB em vez
+    de ~127 KB com os 3 mains).
+- **Estado dos testes**: `tools/wifi/run_tests.sh` verde (8 blocos: extrator,
+  rfu_udp, ar6014_boot [agora pelo caminho lento CMD52], crypto, wifi_net
+  [DHCP broadcast+unicast], wifi_rfu, wpa [replay M3/M4 + TKIP], station
+  [aberto+WPA2 com M3 replay 2 e UDP pós-ready]); suíte completa do emulador
+  verde **`EXIT=0`**: test_demo 6/6, test_wireless 5/5, linkwireless 2/2,
+  linkwireless_ir 1/1, udp_wireless_pair/3nodes 2/2, shim_diag 1/1,
+  perf_probe 2/2, hazards, irq_trap_lr (log em
+  `C:\Users\santa\AppData\Local\Temp\opencode\emu_suite_w4.log`).
+  Firmware release `NO_DEBUG=1` compila sem warnings — **195.072 bytes**,
+  SHA-256 `FD8D4720A087C3200CE320AC2A205BCAC1F059150D5EBD874742C17F2EA120E0`,
+  shim `A1A7B5…` embutido em `0x28000` (corpo idêntico).
+- **Gate físico W4/W5 ainda pendente** (precisa do usuário): copiar
+  `open_agb_firm.firm` + blobs NWM (`sdmc:/3ds/open_agb_firm/wifi/`) +
+  `config.ini` com `wirelessTransport=wifi`/`wifiSsid`/`wifiPassword`, rodar
+  nos 3 consoles (Old 3DS, 3DS XL, New 3DS XL), coletar `boot_debug.txt`/
+  `ir_debug.txt`. Nenhuma linha de `shim/`, `rfu_model.c`, `LinkRfu` ou
+  `LinkChannel` foi alterada.
+
 ---
 
 ## 0. Diretriz atual do usuário (2026-12-28) — prioridade máxima

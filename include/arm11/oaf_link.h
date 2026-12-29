@@ -21,6 +21,7 @@
 #include "types.h"
 #include "link_rfu.h"
 #include "shim_diag.h"
+#include "oaf_wifi.h"
 
 
 #ifdef __cplusplus
@@ -71,6 +72,8 @@ typedef struct
 	u32 irI2cErrors, irIrqCount;
 	u32 shimDiagValid;
 	ShimDiag shimDiag;
+	u32 wirelessTransport; // 0 = IR, 1 = Wi-Fi (active backend)
+	OafWifiDiag wifi;
 } OafLinkDiag;
 
 void OAF_linkGetDiag(OafLinkDiag *out);

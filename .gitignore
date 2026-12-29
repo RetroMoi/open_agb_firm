@@ -39,5 +39,6 @@
 /tools/wifi/test_ar6014_boot
 /tools/wifi/test_crypto
 /tools/wifi/test_wifi_net
+/tools/wifi/test_wifi_rfu
 /tools/wifi/test_wpa
 /tools/wifi/test_station

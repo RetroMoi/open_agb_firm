@@ -91,40 +91,36 @@ void wifiFwFree(WifiFw *const fw)
 	memset(fw, 0, sizeof(*fw));
 }
 
-bool wifiFwLoad(WifiFw *const fw, char *const err, const unsigned errCap)
+bool wifiFwLoad(WifiFw *const fw, const u8 requestedType, char *const err, const unsigned errCap)
 {
 	if(fw == NULL) return false;
 	memset(fw, 0, sizeof(*fw));
 	if(err != NULL && errCap > 0) err[0] = '\0';
 
+	// Type4 is required: the NWM database BDIFF patch is relocated for the
+	// type4 main image (type1 with this database fails right after BMI_DONE;
+	// type5 has no normal station mode). Alternate mains are only loaded when
+	// explicitly requested to keep the boot heap footprint small.
+	const bool wantT1 = requestedType == 1u;
+	const bool wantT5 = requestedType == 5u;
 	const FwEntry entries[] = {
-		{"stubdata.bin",  WIFI_FW_STUBDATA_SIZE, WIFI_FW_STUBDATA_SIZE, true,  &fw->stubData,  &fw->stubDataSize},
-		{"stubcode.bin",  WIFI_FW_STUBCODE_SIZE, WIFI_FW_STUBCODE_SIZE, true,  &fw->stubCode,  &fw->stubCodeSize},
-		{"database.bin",  WIFI_FW_DATABASE_SIZE, WIFI_FW_DATABASE_SIZE, true,  &fw->database,  &fw->databaseSize},
+		{"stubdata.bin",   WIFI_FW_STUBDATA_SIZE, WIFI_FW_STUBDATA_SIZE, true,  &fw->stubData,  &fw->stubDataSize},
+		{"stubcode.bin",   WIFI_FW_STUBCODE_SIZE, WIFI_FW_STUBCODE_SIZE, true,  &fw->stubCode,  &fw->stubCodeSize},
+		{"database.bin",   WIFI_FW_DATABASE_SIZE, WIFI_FW_DATABASE_SIZE, true,  &fw->database,  &fw->databaseSize},
+		{"main_type4.bin", WIFI_FW_MAIN_MIN_SIZE, WIFI_FW_MAIN_MAX_SIZE, true,  &fw->mainType4, &fw->mainType4Size},
 		{"main_type1.bin", WIFI_FW_MAIN_MIN_SIZE, WIFI_FW_MAIN_MAX_SIZE, false, &fw->mainType1, &fw->mainType1Size},
-		{"main_type4.bin", WIFI_FW_MAIN_MIN_SIZE, WIFI_FW_MAIN_MAX_SIZE, false, &fw->mainType4, &fw->mainType4Size},
 		{"main_type5.bin", WIFI_FW_MAIN_MIN_SIZE, WIFI_FW_MAIN_MAX_SIZE, false, &fw->mainType5, &fw->mainType5Size},
 	};
 
 	for(unsigned i = 0; i < sizeof(entries) / sizeof(entries[0]); i++)
 	{
+		if(&fw->mainType1 == entries[i].dst && !wantT1) continue;
+		if(&fw->mainType5 == entries[i].dst && !wantT5) continue;
 		if(!loadFile(&entries[i], WIFI_FW_DIR, err, errCap))
 		{
 			wifiFwFree(fw);
 			return false;
 		}
-	}
-
-	// Type4 is required: the NWM database BDIFF patch is relocated for the
-	// type4 main image (type1 with this database fails right after BMI_DONE;
-	// type5 has no normal station mode). See 3dbrew/GBATEK and the bare-metal
-	// AR6014 bring-up notes.
-	if(fw->mainType4 == NULL)
-	{
-		if(err != NULL && errCap > 0)
-			ee_snprintf(err, errCap, "main_type4.bin missing in %s", WIFI_FW_DIR);
-		wifiFwFree(fw);
-		return false;
 	}
 	return true;
 }

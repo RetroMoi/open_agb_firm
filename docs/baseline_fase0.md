@@ -6,17 +6,19 @@ Estado virtual: **suíte verde**; gate físico ainda pendente (ver §5).
 
 ## 1. Build reproduzível e artefatos
 
-- Firmware release de teste (W0: transporte plugável `RfuTransport` + camada
-  RFU/UDP portátil `rfu_udp.c` + virtual UDP; fast path de IRQ + handshake
-  RFU com retry/ACK idempotente + diagnóstico; `NO_DEBUG=1`):
-  - `open_agb_firm.firm` — **158.208 bytes**
-  - SHA-256: `32B58385209D01A9F2A9CF0F5930E3B28C7C2D1FCBBB3044C4971C39D91F5BB3`
+- Firmware release de teste (W4: transporte plugável `RfuTransport`,
+  camada RFU/UDP + driver Wi-Fi AR6014/WMI/WPA2/IPv4 mínimo + backend Wi-Fi
+  `wifi_rfu`/`oaf_wifi` e IR como fallback; `NO_DEBUG=1`):
+  - `open_agb_firm.firm` — **195.072 bytes**
+  - SHA-256: `FD8D4720A087C3200CE320AC2A205BCAC1F059150D5EBD874742C17F2EA120E0`
   - Build: `make clean && make -j NO_DEBUG=1` (release: `-O2 -flto`, sem
     `-fno-inline`/stack protector). O firmware de teste anterior (debug)
     explicava boa parte da lentidão do boot; ver `docs/contexto_conversa.md`.
+  - Estado anterior (W0): 158.208 bytes, SHA-256
+    `32B58385209D01A9F2A9CF0F5930E3B28C7C2D1FCBBB3044C4971C39D91F5BB3`.
 - Blob do shim: `shim/shim.bin` — **17.312 bytes**, SHA-256
   `A1A7B56E0838813171B21CFC017C8CBF2A22A82FB9C7FDEB4558A3DEF509EA96`;
-  embutido no firmware em `0x1FBFC` (header `OAFS` v1, handler `0x09F00020`,
+  embutido no firmware em `0x28000` (header `OAFS` v1, handler `0x09F00020`,
   `blobSize=17312`, corpo idêntico).
 - Backup do firmware oficial/upstream no SD do usuário (referência):
   `open_agb_firm.firm` 112.128 bytes, SHA-256

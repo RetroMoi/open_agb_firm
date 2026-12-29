@@ -48,6 +48,11 @@
                         "saveOverride=false\n"    \
                         "defaultSave=sram_256k\n" \
                         "wirelessShim=false\n"    \
+                        "wirelessTransport=ir\n"  \
+                        "wifiSsid=\n"             \
+                        "wifiPassword=\n"         \
+                        "wifiSecurity=auto\n"     \
+                        "wifiFirmwareType=auto\n" \
                         "irDebugLog=false"
 
 
@@ -96,10 +101,23 @@ OafConfig g_oafConfig =
 	14,    // defaultSave
 	false, // linkChannel
 	false, // wirelessShim
-	false  // irDebugLog
+	false, // irDebugLog
+	OAF_WIRELESS_TRANSPORT_IR, // wirelessTransport
+	"",    // wifiSsid
+	"",    // wifiPassword
+	OAF_WIFI_SEC_AUTO, // wifiSecurity
+	0      // wifiFirmwareType (auto)
 };
 
 
+
+static void copyConfigString(char *const dst, const size_t cap, const char *src)
+{
+	if(dst == NULL || cap == 0) return;
+	if(src == NULL) src = "";
+	strncpy(dst, src, cap - 1);
+	dst[cap - 1] = '\0';
+}
 
 static u32 parseButtons(const char *str)
 {
@@ -272,6 +290,28 @@ static int cfgIniCallback(void *user, const char *section, const char *name, con
 			config->wirelessShim = (strcmp(value, "true") == 0 ? true : false);
 		if(strcmp(name, "irDebugLog") == 0)
 			config->irDebugLog = (strcmp(value, "true") == 0 ? true : false);
+		if(strcmp(name, "wirelessTransport") == 0)
+		{
+			if(strcmp(value, "wifi") == 0) config->wirelessTransport = OAF_WIRELESS_TRANSPORT_WIFI;
+			else if(strcmp(value, "ir") == 0) config->wirelessTransport = OAF_WIRELESS_TRANSPORT_IR;
+		}
+		if(strcmp(name, "wifiSsid") == 0)
+			copyConfigString(config->wifiSsid, sizeof(config->wifiSsid), value);
+		if(strcmp(name, "wifiPassword") == 0)
+			copyConfigString(config->wifiPassword, sizeof(config->wifiPassword), value);
+		if(strcmp(name, "wifiSecurity") == 0)
+		{
+			if(strcmp(value, "open") == 0) config->wifiSecurity = OAF_WIFI_SEC_OPEN;
+			else if(strcmp(value, "wpa2") == 0) config->wifiSecurity = OAF_WIFI_SEC_WPA2;
+			else config->wifiSecurity = OAF_WIFI_SEC_AUTO;
+		}
+		if(strcmp(name, "wifiFirmwareType") == 0)
+		{
+			if(strcmp(value, "1") == 0) config->wifiFirmwareType = 1;
+			else if(strcmp(value, "4") == 0) config->wifiFirmwareType = 4;
+			else if(strcmp(value, "5") == 0) config->wifiFirmwareType = 5;
+			else config->wifiFirmwareType = 0;
+		}
 		if(strcmp(name, "defaultSave") == 0)
 		{
 			if(strcmp(value, "eeprom_8k") == 0)

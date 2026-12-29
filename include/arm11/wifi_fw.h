@@ -22,9 +22,9 @@
 // NWM system title (see tools/wifi/extract_nwm.py). The blobs live on the SD
 // card under sdmc:/3ds/open_agb_firm/wifi/ and are never distributed with the
 // firmware. Layout of the directory:
-//   stubdata.bin, stubcode.bin, database.bin,
-//   main_type1.bin, main_type4.bin, main_type5.bin (main images optional
-//   individually; at least one must be present).
+//   stubdata.bin, stubcode.bin, database.bin, main_type4.bin (required);
+//   main_type1.bin / main_type5.bin are optional alternates loaded only when
+//   wifiFirmwareType selects them.
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -57,9 +57,12 @@ typedef struct WifiFw
 	u32 mainType5Size;
 } WifiFw;
 
-// Loads the firmware blobs from WIFI_FW_DIR into heap buffers. On failure all
-// allocations are released, *fw is zeroed and err receives a short reason.
-bool wifiFwLoad(WifiFw *fw, char *err, unsigned errCap);
+// Loads the firmware blobs from WIFI_FW_DIR into heap buffers. main_type4.bin
+// is always required (the NWM database BDIFF patch is relocated for it); an
+// alternate main_type1.bin/main_type5.bin is loaded only when requestedType is
+// 1 or 5 and the file exists. On failure all allocations are released, *fw is
+// zeroed and err receives a short reason.
+bool wifiFwLoad(WifiFw *fw, u8 requestedType, char *err, unsigned errCap);
 void wifiFwFree(WifiFw *fw);
 
 // Selects a main firmware image: requested 0 = auto (type4, the only image

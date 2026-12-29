@@ -1,8 +1,9 @@
 # tools/wifi — transporte Wi-Fi (AP 2,4 GHz) do RFU
 
-Ferramentas e testes de host do transporte Wi-Fi do `open_agb_firm`
-(`rfu_udp.c` / futuro driver AR6014). Nada aqui contém firmware da Nintendo:
-os blobs da NWM são extraídos do **próprio console do usuário**.
+Ferramentas, driver e testes do transporte Wi-Fi do `open_agb_firm`
+(RFU1 sobre UDP/IPv4 usando o AR6014 do 3DS via SDIO). Nada aqui contém
+firmware da Nintendo: os blobs da NWM são extraídos do **próprio console do
+usuário**.
 
 ## Testes de host (WSL/Linux)
 
@@ -15,10 +16,61 @@ bash tools/wifi/run_tests.sh
   "newer" e "older").
 - `test_rfu_udp.c`: testa a camada portátil RFU/UDP (`rfu_udp.c`) e o wrapper
   `RfuTransport` com 3 nós em sockets UDP POSIX reais.
+- `test_ar6014_boot.c`: chip AR6014 virtual atrás do `WifiBus` — boot BMI
+  (stub, main LZ, database, patches HI), HTC_READY, conexão dos serviços WMI,
+  `WMI_READY` (MAC/fwVersion) e timeout.
+- `test_crypto.c`: SHA-1, HMAC-SHA-1, PBKDF2, PRF-384, AES-128 (bloco) e
+  RFC 3394 wrap/unwrap com vetores FIPS/RFC/WPA independentes.
+- `test_wifi_net.c`: pilha IPv4 mínima (`wifi_net.c`) — DHCP
+  DISCOVER/OFFER/REQUEST/ACK, retries/falha, ARP request/reply/cache, UDP
+  unicast/broadcast, checksums e filtros.
+- `test_wpa.c`: handshake WPA2-PSK de 4 vias (M1→M2, M3→M4, MIC, unwrap da
+  GTK, RSN IE nas 3 variantes, payload `WMI_ADD_CIPHER_KEY` de 45 B) contra
+  vetores gerados em Python e AP virtual; MIC inválido e senha errada/timeout.
+- `test_wifi_rfu.c`: cola portátil Wi-Fi↔RFU/UDP (`wifi_rfu.c`) com duas
+  estações simuladas: envelope, aprendizado de peer, unicast, fallback para
+  broadcast, descarte de eco, fila RX/overflow e polling.
+- `test_station.c`: estação AR6014 completa contra chip + AP virtuais (BMI,
+  HTC, WMI scan/BSSINFO/RSN, connect aberto e WPA2 com EAPOL 4 vias e
+  instalação de chaves, DHCP, UDP RX/TX/broadcast pós-ready).
 
 O ambiente virtual completo (GBA emulado + shim ARM7 + canal KEYCNT) roda com
 `tools/emu/run_tests.sh`, incluindo `test_udp_wireless.py` (demo
 `LinkWireless_demo` sobre o transporte UDP, 2 e 3 consoles).
+
+## Usar Wi-Fi no `open_agb_firm` (W4)
+
+Depois de copiar os blobs da NWM para `sdmc:/3ds/open_agb_firm/wifi/` (seção
+abaixo), edite `sdmc:/3ds/open_agb_firm/config.ini` (ou o `config.ini` do jogo):
+
+```ini
+[advanced]
+wirelessShim=true
+wirelessTransport=wifi
+wifiSsid=NomeDoAP24GHz
+wifiPassword=senhaWPA2
+wifiSecurity=auto
+wifiFirmwareType=auto
+irDebugLog=true
+```
+
+- `wirelessTransport=ir` (padrão) mantém o IR; `wifi` tenta o Wi-Fi e, se
+  qualquer etapa falhar (config, blobs ausentes, boot AR6014, scan, WPA2, DHCP),
+  volta automaticamente para o IR e grava o motivo nos logs.
+- `wifiSecurity=auto` usa senha vazia = rede aberta e senha 8..63 = WPA2-PSK;
+  `open`/`wpa2` forçam o modo. O AP precisa ser 2,4 GHz (b/g/n), WPA2-PSK/AES
+  (CCMP) ou aberto, e sem client isolation entre os consoles.
+- `wifiFirmwareType=auto` usa `main_type4.bin` (obrigatório pelo patch BDIFF do
+  `database.bin`); `wifiFirmwareType=1|4|5` seleciona outro `main_typeN.bin` se
+  presente.
+- Bring-up: os blobs são lidos do SD e enviados ao AR6014 no boot (core 0,
+  antes do core 1/GBA), depois o chip faz scan dos 13 canais, associação, WPA2
+  (se aplicável) e DHCP. Só então o core 1 inicia o transporte RFU/UDP. A
+  primeira validação física ainda está pendente (gate W5).
+- Diagnóstico: com `irDebugLog=true`, `boot_debug.txt` (linha `wifi ...`) e
+  `ir_debug.txt` (linhas `wifi transport`, `wifi.st`, `wifi.net`, `wifi.udp`)
+  mostram estágio/erro do AR6014, clock SDIO, contadores da estação, DHCP/IP,
+  WPA2 e do transporte RFU/UDP.
 
 ## Extrair o firmware Wi-Fi da NWM (W1)
 

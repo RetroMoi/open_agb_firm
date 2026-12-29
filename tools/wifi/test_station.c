@@ -52,10 +52,17 @@ typedef struct
 	uint8_t keyUsage[4];
 	// AP state
 	uint8_t pmk[32], ptk[48], anonce[32], snonce[32], replay[8];
-	uint8_t m2Seen, m3Sent, m4Seen, dhcpDone;
+	uint8_t m2Seen, m3Sent, m4Seen, m4ReplayOk, dhcpDone;
 	uint8_t scanDone, connectDone;
 	uint8_t regs[0x500];
 	uint32_t nowMs;
+	// Last UDP datagram sent by the station (captured from the fake AP side).
+	uint32_t udpRxCount;
+	uint32_t udpLastSrcIp, udpLastDstIp;
+	uint16_t udpLastSport, udpLastDport;
+	uint32_t udpLastLen;
+	uint8_t udpLastSrcMac[6], udpLastDstMac[6];
+	uint8_t udpLastData[128];
 } FakeChip;
 
 static uint32_t rd32le(const uint8_t *p)
@@ -177,7 +184,7 @@ static void apBuildM3(FakeChip *f, const uint8_t *const m2, uint32_t m2Len)
 	kb3[0] = 2;
 	wr16be(kb3 + 1, 0x13CA);
 	wr16be(kb3 +3, 16);
-	memcpy(kb3 + 5, kb + 5, 8);
+	kb3[12] = 2; // replay counter incremented by the AP for M3
 	memcpy(kb3 + 13, f->anonce, 32);
 	wr16be(kb3 + 93, 32);
 	memcpy(kb3 + 95, wrapped, 32);
@@ -241,6 +248,33 @@ static void apSendDhcp(FakeChip *f, const uint8_t *const req, uint32_t reqLen, u
 	f->dhcpDone = (type == 5) ? 1 : 0;
 }
 
+// AP -> station UDP datagram (Ethernet src = AP MAC, IP src = srcIp).
+static void apSendUdp(FakeChip *f, const uint32_t srcIp, const uint32_t dstIp,
+                      const uint16_t sport, const uint16_t dport,
+                      const uint8_t *const payload, const uint32_t len)
+{
+	if(len > 1200) return;
+	uint8_t frame[14 + 20 + 8 + 1200];
+	memset(frame, 0, 14 + 20 + 8 + len);
+	memcpy(frame, g_staMac, 6);
+	memcpy(frame + 6, g_apMac, 6);
+	wr16be(frame + 12, 0x0800);
+	uint8_t *const ip = frame + 14;
+	ip[0] = 0x45; ip[8] = 64; ip[9] = 17;
+	wr16be(ip + 2, (uint16_t)(20 + 8 + len));
+	wr16be(ip + 4, 0x4242);
+	wr32be(ip + 12, srcIp);
+	wr32be(ip + 16, dstIp);
+	wr16be(ip + 10, csum(ip, 20));
+	uint8_t *const udp = ip + 20;
+	wr16be(udp, sport);
+	wr16be(udp + 2, dport);
+	wr16be(udp + 4, (uint16_t)(8 + len));
+	wr16be(udp + 6, 0); // checksum 0 = not computed
+	if(len) memcpy(udp + 8, payload, len);
+	postDataFrame(f, frame, 14 + 20 + 8 + len);
+}
+
 static void fakeApRxEth(FakeChip *f, const uint8_t *const eth, const uint32_t len)
 {
 	if(len < 14) return;
@@ -256,7 +290,11 @@ static void fakeApRxEth(FakeChip *f, const uint8_t *const eth, const uint32_t le
 			apBuildM3(f, eth, len);
 		}
 		else if(ki == 0x030A)
+		{
 			f->m4Seen = 1;
+			f->m4ReplayOk = (kb[12] == 2 && kb[5] == 0 && kb[6] == 0 && kb[7] == 0 &&
+			                 kb[8] == 0 && kb[9] == 0 && kb[10] == 0 && kb[11] == 0) ? 1 : 0;
+		}
 		return;
 	}
 	if(type == 0x0800 && len >= 14 + 20 + 8)
@@ -265,7 +303,22 @@ static void fakeApRxEth(FakeChip *f, const uint8_t *const eth, const uint32_t le
 		const uint8_t *udp = ip + 20;
 		const uint16_t sport = (uint16_t)((udp[0] << 8) | udp[1]);
 		const uint16_t dport = (uint16_t)((udp[2] << 8) | udp[3]);
-		(void)sport;
+		const uint32_t ulenTotal = (uint32_t)((udp[4] << 8) | udp[5]);
+		if(dport != 67 && ulenTotal >= 8 && len >= 14 + 20 + ulenTotal)
+		{
+			const uint32_t dlen = ulenTotal - 8;
+			f->udpRxCount++;
+			f->udpLastSrcIp = rd32be(ip + 12);
+			f->udpLastDstIp = rd32be(ip + 16);
+			f->udpLastSport = sport;
+			f->udpLastDport = dport;
+			f->udpLastLen = dlen;
+			memcpy(f->udpLastSrcMac, eth + 6, 6);
+			memcpy(f->udpLastDstMac, eth, 6);
+			const uint32_t copy = dlen > sizeof(f->udpLastData) ? sizeof(f->udpLastData) : dlen;
+			if(copy) memcpy(f->udpLastData, udp + 8, copy);
+			return;
+		}
 		if(dport == 67)
 		{
 			const uint8_t *dh = udp + 8;
@@ -641,7 +694,7 @@ static void runStation(int protocol, const char *pass)
 
 	if(protocol == 1)
 	{
-		CHECK(f->m2Seen && f->m3Sent && f->m4Seen);
+		CHECK(f->m2Seen && f->m3Sent && f->m4Seen && f->m4ReplayOk);
 		CHECK(st.useWpa && st.wpa.complete && st.wpa.haveGtk);
 		CHECK(f->addKeyPairwise == 1 && f->addKeyGroup == 1);
 		// Installed keys must match the independently derived PTK/GTK.
@@ -658,7 +711,35 @@ static void runStation(int protocol, const char *pass)
 	CHECK(f->cmdCount[AR6014_WMI_START_SCAN] == 1);
 	CHECK(f->cmdCount[AR6014_WMI_CONNECT] == 1);
 	CHECK(f->cmdCount[AR6014_WMI_ADD_CIPHER_KEY] == (protocol ? 2u : 0u));
-	(void)sizeof(g_rxCount);
+
+	// --- UDP data path after ready (used by the RFU/UDP transport) ---
+	const uint32_t staIp = 0xC0A80132u;
+	const uint32_t peerIp = 0xC0A8014Du;
+	const uint8_t in[9] = {'r','f','u','d','a','t','a','!'};
+	apSendUdp(f, peerIp, staIp, 47801, 47800, in, sizeof(in));
+	CHECK(wifiStationService(&st, 5000) >= 1);
+	CHECK(g_rxCount == 1 && g_rxSrcIp == peerIp && g_rxSrcPort == 47801 &&
+	      g_rxLen == sizeof(in) && memcmp(g_rxData, in, sizeof(in)) == 0);
+
+	// Unicast back: peer MAC/IP learned from the received IP frame, so the
+	// datagram goes straight to the peer's MAC without an ARP exchange.
+	const uint8_t out[6] = {1,2,3,4,5,6};
+	g_rxCount = 0;
+	f->udpRxCount = 0;
+	CHECK(!wifiStationUdpSend(&st, 0xC0A80177u, 47800, out, sizeof(out), 5010)); // ARP pending
+	CHECK(f->udpRxCount == 0);
+	CHECK(wifiStationUdpSend(&st, peerIp, 47800, out, sizeof(out), 5020));
+	CHECK(f->udpRxCount == 1 && f->udpLastSrcIp == staIp && f->udpLastDstIp == peerIp);
+	CHECK(f->udpLastSport == 47800 && f->udpLastDport == 47800 && f->udpLastLen == sizeof(out));
+	CHECK(memcmp(f->udpLastData, out, sizeof(out)) == 0);
+	CHECK(memcmp(f->udpLastDstMac, g_apMac, 6) == 0);
+
+	// Broadcast: Ethernet broadcast + limited broadcast when unconfigured? The
+	// station is configured, so subnet broadcast 192.168.1.255 is used.
+	f->udpRxCount = 0;
+	CHECK(wifiStationUdpBroadcast(&st, 47800, out, sizeof(out)));
+	CHECK(f->udpRxCount == 1 && f->udpLastDstIp == 0xC0A801FFu);
+	CHECK(memcmp(f->udpLastDstMac, (const uint8_t[6]){0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}, 6) == 0);
 }
 
 int main(void)

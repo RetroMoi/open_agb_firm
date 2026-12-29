@@ -295,6 +295,12 @@ static uint32_t fakeNow(void *const ctx)
 	return ((FakeChip*)ctx)->nowMs;
 }
 
+static bool fakeSlowClock(void *const ctx)
+{
+	(void)ctx;
+	return true; // Exercise the 523 kHz CMD52 frame-read path.
+}
+
 static const WifiBus g_fakeBus =
 {
 	.cmd52_read = fakeCmd52Read,
@@ -303,6 +309,7 @@ static const WifiBus g_fakeBus =
 	.cmd53_write = fakeCmd53Write,
 	.delayMs = fakeDelay,
 	.nowMs = fakeNow,
+	.slowClock = fakeSlowClock,
 };
 
 static FakeChip g_chip;

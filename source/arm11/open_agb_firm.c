@@ -36,6 +36,7 @@
 #include "drivers/lgy_common.h"
 #include "arm11/oaf_video.h"
 #include "arm11/oaf_link.h"
+#include "arm11/oaf_wifi.h"
 #include "arm11/drivers/lgy11.h"
 #include "arm11/drivers/performance_monitor.h"
 #include "arm11/drivers/pdn.h"
@@ -651,6 +652,11 @@ Result oafInitAndRun(void)
 			res = LGY_prepareGbaMode(g_oafConfig.directBoot, saveType, filePath);
 			bootDiag.prepareCycles = __getCcnt() - shimEnd;
 			__setPmnc(pmnc);
+			// Wi-Fi transport bring-up runs on core 0 before core 1 starts so
+			// firmware upload/scan/association never stalls the GBA link channel.
+			if(res == RES_OK && g_oafConfig.wirelessShim &&
+			   g_oafConfig.wirelessTransport == OAF_WIRELESS_TRANSPORT_WIFI)
+				(void)OAF_wifiPrepare();
 			if(g_oafConfig.irDebugLog) writeBootDebugLog(&bootDiag);
 			if(res == RES_OK)
 			{
@@ -689,7 +695,7 @@ Result oafInitAndRun(void)
 
 static void writeBootDebugLog(const ShimBootDiag *const bd)
 {
-	char buf[512];
+	char buf[768];
 	memset(buf, ' ', sizeof(buf)); // avoid stale tail (fsQuickWrite doesn't truncate)
 	const u32 cycPerMs = bd->cpuMhz * 1000u;
 	const u32 div = cycPerMs ? cycPerMs : 268000u;
@@ -697,10 +703,13 @@ static void writeBootDebugLog(const ShimBootDiag *const bd)
 	const u32 patchMs = bd->patchCycles / div;
 	const u32 scanMs = bd->scanCycles / div;
 	const u32 prepMs = bd->prepareCycles / div;
+	OafWifiDiag wd;
+	OAF_wifiGetDiag(&wd);
 	const u32 n = ee_snprintf(buf, sizeof(buf),
 		"boot rom=%u wirelessShim=%u linkChannel=%u irDebugLog=%u colorProfile=%u build=%u cpuMhz=%u\n"
 		"shim source=%u handler=%08X cycles load=%u patch=%u scan=%u prepare=%u ms load=%u patch=%u scan=%u prepare=%u\n"
-		"scan count=%u dropped=%u pendingHits=%u cap=%u retried=%u v3=%u thumbCls=%u armCls=%u mallocFail=%u\n",
+		"scan count=%u dropped=%u pendingHits=%u cap=%u retried=%u v3=%u thumbCls=%u armCls=%u mallocFail=%u\n"
+		"wifi transport=%u prepared=%u active=%u err=%u '%s' fw=%u ar.st=%u arErr=%u busErr=%u st=%u stErr=%u ip=%08X sdclk=%02X sdCErr=%u sdDErr=%u sdTO=%u\n",
 		(unsigned)bd->romSize, (unsigned)g_oafConfig.wirelessShim,
 		(unsigned)g_oafConfig.linkChannel, (unsigned)g_oafConfig.irDebugLog,
 		(unsigned)(g_oafConfig.linkChannel ? 0u : g_oafConfig.colorProfile),
@@ -711,7 +720,13 @@ static void writeBootDebugLog(const ShimBootDiag *const bd)
 		(unsigned)loadMs, (unsigned)patchMs, (unsigned)scanMs, (unsigned)prepMs,
 		(unsigned)bd->count, (unsigned)bd->dropped, (unsigned)bd->pendingHits,
 		(unsigned)bd->cap, (unsigned)bd->retried, (unsigned)bd->v3,
-		(unsigned)bd->thumbCls, (unsigned)bd->armCls, (unsigned)bd->mallocFail);
+		(unsigned)bd->thumbCls, (unsigned)bd->armCls, (unsigned)bd->mallocFail,
+		(unsigned)g_oafConfig.wirelessTransport, (unsigned)wd.prepared,
+		(unsigned)wd.active, (unsigned)wd.errorStage, wd.error,
+		(unsigned)wd.fwMainSize, (unsigned)wd.arStage, (unsigned)wd.arLastError,
+		(unsigned)wd.arBusErrors, (unsigned)wd.stStage, (unsigned)wd.stLastError,
+		(unsigned)wd.ip, (unsigned)wd.sdioClockDiv & 0xFFu,
+		(unsigned)wd.sdioCmdErrors, (unsigned)wd.sdioDataErrors, (unsigned)wd.sdioTimeouts);
 	if(n < sizeof(buf)) buf[n] = '\n'; // replace NUL; rest stays spaces
 	fsQuickWrite("boot_debug.txt", buf, sizeof(buf));
 }
@@ -720,7 +735,7 @@ static void writeIrDebugLog(const u32 frame)
 {
 	OafLinkDiag d;
 	OAF_linkGetDiag(&d);
-	char buf[1280]; // worst-case width of all diagnostic lines
+	char buf[2048]; // worst-case width of all diagnostic lines
 	memset(buf, ' ', sizeof(buf)); // avoid stale tail (fsQuickWrite doesn't truncate)
 	// Event ring: 16 x 16-bit events packed two per word, oldest first.
 	const u32 *const evp = d.shimDiag.rfuEvPack;
@@ -733,7 +748,11 @@ static void writeIrDebugLog(const u32 frame)
 		"shim.rfu com=%u st=%u cmd=%02X plen=%u host=%04X cli=%04X/%u hid=%04X qc=%u peers=%u\n"
 		"shim.hs h0=%08X ttl=%u cli=%08X lp=%08X ic=%08X cp=%08X cnt=%08X %08X %08X %08X %08X %08X %08X %08X %08X %08X\n"
 		"shim.ev seq=%u %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X\n"
-		"shim.net fl=%u sent=%u recv=%u sErr=%u pErr=%u lseq=%u lret=%u lre=%u now=%u retry=%u next=%u dSent=%u\n",
+		"shim.net fl=%u sent=%u recv=%u sErr=%u pErr=%u lseq=%u lret=%u lre=%u now=%u retry=%u next=%u dSent=%u\n"
+		"wifi transport=%u prepared=%u active=%u err=%u ar.st=%u arErr=%u busErr=%u fw=%08X htcC=%u txF=%u assert=%u sdclk=%02X sdCErr=%u sdDErr=%u sdTO=%u\n"
+		"wifi.st stage=%u err=%u ev=%u scan=%u bss=%u link=%u disc=%08X cmdErr=%u/%u ch=%u rssi=%d sec=%u wpa=%u m1=%u m3=%u mic=%u gtk=%u cmp=%u\n"
+		"wifi.net ip=%08X mask=%08X gw=%08X mac=%08X/%04X tx=%u rx=%u bad=%u drop=%u arp=%u dhcp=%u\n"
+		"wifi.udp tx=%u uni=%u bc=%u fb=%u err=%u rx=%u del=%u ign=%u own=%u bad=%u err2=%u qdrop=%u polls=%u\n",
 		(unsigned)frame, (unsigned)d.core1Loops,
 		(unsigned)d.linkFrames, (unsigned)d.linkCrcErrors, (unsigned)d.linkTimeouts,
 		(unsigned)d.linkAborts, (unsigned)d.linkGlitches,
@@ -781,7 +800,35 @@ static void writeIrDebugLog(const u32 frame)
 		(unsigned)d.shimDiag.netPollErrors, (unsigned)d.shimDiag.netLinkSeq,
 		(unsigned)d.shimDiag.netLinkRetries, (unsigned)d.shimDiag.netLinkReReads,
 		(unsigned)d.shimDiag.netNowTicks, (unsigned)d.shimDiag.netRetryAfter,
-		(unsigned)d.shimDiag.netNextPoll, (unsigned)d.shimDiag.diagSent);
+		(unsigned)d.shimDiag.netNextPoll, (unsigned)d.shimDiag.diagSent,
+		(unsigned)d.wirelessTransport, (unsigned)d.wifi.prepared, (unsigned)d.wifi.active,
+		(unsigned)d.wifi.errorStage, (unsigned)d.wifi.arStage, (unsigned)d.wifi.arLastError,
+		(unsigned)d.wifi.arBusErrors, (unsigned)d.wifi.arFwVersion,
+		(unsigned)d.wifi.arHtcCredit, (unsigned)d.wifi.arHtcTxFrames,
+		(unsigned)d.wifi.arFwAsserted, (unsigned)d.wifi.sdioClockDiv & 0xFFu,
+		(unsigned)d.wifi.sdioCmdErrors, (unsigned)d.wifi.sdioDataErrors,
+		(unsigned)d.wifi.sdioTimeouts,
+		(unsigned)d.wifi.stStage, (unsigned)d.wifi.stLastError,
+		(unsigned)d.wifi.stEvents, (unsigned)d.wifi.stScanEvents,
+		(unsigned)d.wifi.stBssCount, (unsigned)d.wifi.stLinkUp,
+		(unsigned)d.wifi.stDisconnectReason, (unsigned)d.wifi.stCmdErrors,
+		(unsigned)d.wifi.stLastCmdError, (unsigned)d.wifi.stChannel,
+		(int)(s32)d.wifi.stRssi, (unsigned)d.wifi.stSec, (unsigned)d.wifi.stUseWpa,
+		(unsigned)d.wifi.stWpaM1, (unsigned)d.wifi.stWpaM3,
+		(unsigned)d.wifi.stWpaMicErrors, (unsigned)d.wifi.stWpaHaveGtk,
+		(unsigned)d.wifi.stWpaComplete,
+		(unsigned)d.wifi.ip, (unsigned)d.wifi.mask, (unsigned)d.wifi.gw,
+		(unsigned)d.wifi.mac0, (unsigned)d.wifi.mac1,
+		(unsigned)d.wifi.netTxFrames, (unsigned)d.wifi.netRxFrames,
+		(unsigned)d.wifi.netRxBad, (unsigned)d.wifi.netTxDrops,
+		(unsigned)d.wifi.netArpReq, (unsigned)d.wifi.netRxDhcp,
+		(unsigned)d.wifi.udpTxPackets, (unsigned)d.wifi.udpTxUnicast,
+		(unsigned)d.wifi.udpTxBroadcast, (unsigned)d.wifi.udpTxFallback,
+		(unsigned)d.wifi.udpTxErrors, (unsigned)d.wifi.udpRxPackets,
+		(unsigned)d.wifi.udpRxDelivered, (unsigned)d.wifi.udpRxIgnored,
+		(unsigned)d.wifi.udpRxOwn, (unsigned)d.wifi.udpRxBad,
+		(unsigned)d.wifi.udpRxErrors, (unsigned)d.wifi.queueDropped,
+		(unsigned)d.wifi.polls);
 	if(n < sizeof(buf)) buf[n] = '\n'; // replace NUL; rest stays spaces
 	fsQuickWrite("ir_debug.txt", buf, sizeof(buf));
 }

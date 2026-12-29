@@ -65,8 +65,20 @@ typedef struct
 	u16 defaultSave; // TODO: Should be u8. Investigate if u8 has any downsides.
 	bool linkChannel; // Experimental GBA <-> ARM11 channel.
 	bool wirelessShim; // Experimental generic Wireless Adapter shim (C scanner + RFU model).
-	bool irDebugLog; // Write periodic RFU/IR diagnostics to ir_debug.txt.
+	bool irDebugLog; // Write periodic RFU/IR/Wi-Fi diagnostics to ir_debug.txt.
+	u8 wirelessTransport; // 0 = IR (default/fallback), 1 = Wi-Fi (RFU1 over UDP/IPv4).
+	char wifiSsid[33];    // 2.4 GHz AP SSID (1..32 bytes).
+	char wifiPassword[64]; // WPA2-PSK passphrase (8..63 bytes) or empty for open AP.
+	u8 wifiSecurity;      // 0 = auto (empty password = open), 1 = open, 2 = WPA2-PSK.
+	u8 wifiFirmwareType;  // 0 = auto (type4), 1/4/5 = main_typeN.bin from the SD dir.
 } OafConfig;
+
+#define OAF_WIRELESS_TRANSPORT_IR   0u
+#define OAF_WIRELESS_TRANSPORT_WIFI 1u
+
+#define OAF_WIFI_SEC_AUTO 0u
+#define OAF_WIFI_SEC_OPEN 1u
+#define OAF_WIFI_SEC_WPA2 2u
 
 extern OafConfig g_oafConfig; // Global config in config.c.
 

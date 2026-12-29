@@ -139,13 +139,15 @@ static void testHandshake(void)
 	CHECK(rsn[0] == 48 && rsn[1] == 20 && rsn[2] == 1 && rsn[3] == 0);
 	CHECK(rd16(rsn + 20) == 0x0000);
 
-	// Message 3 (encrypted GTK) -> Message 4.
+	// Message 3 (encrypted GTK) -> Message 4. AP increments the replay counter
+	// from 1 (M1) to 2 (M3); M4 must echo the counter of M3.
+	const uint8_t replay3[8] = {0,0,0,0,0,0,0,2};
 	uint8_t kde[24];
 	unhex("dd16000fac010100404142434445464748494a4b4c4d4e4f", kde);
 	uint8_t wrapped[32];
 	wifiAesKeyWrap(w.ptk + 16, kde, sizeof(kde), wrapped);
 	uint8_t m3[14 + 4 + 95 + 32];
-	const uint32_t m3Len = buildApFrame(m3, sta, ap, 0x13CA, replay, anonce,
+	const uint32_t m3Len = buildApFrame(m3, sta, ap, 0x13CA, replay3, anonce,
 	                                    wrapped, sizeof(wrapped), w.ptk, NULL);
 	CHECK(m3Len == sizeof(m3));
 	g_tx.count = 0;
@@ -161,8 +163,8 @@ static void testHandshake(void)
 	const uint8_t *const kb4 = e4 + 4;
 	CHECK(memcmp(g_tx.frame, ap, 6) == 0);
 	CHECK(rd16(kb4 + 1) == 0x030A);
-	CHECK(memcmp(kb4 + 5, replay, 8) == 0);
-	unhex("8441ee14ef0313cc44f87d1ce5e13dc4", expectedMic4);
+	CHECK(memcmp(kb4 + 5, replay3, 8) == 0);
+	unhex("efb118dfa25502610fa04dc4a191e150", expectedMic4);
 	CHECK(memcmp(kb4 + 77, expectedMic4, 16) == 0);
 
 	// WMI_ADD_CIPHER_KEY payloads.
@@ -173,6 +175,18 @@ static void testHandshake(void)
 	wifiWpaBuildAddKey(&w, true, add);
 	CHECK(add[0] == 1 && add[1] == WIFI_WMI_CIPHER_AES && add[2] == 1 && add[3] == 16);
 	for(unsigned i = 0; i < 16; i++) CHECK(add[12 + i] == (uint8_t)(0x40 + i));
+	CHECK(add[44] == 3);
+
+	// TKIP group key: 32 bytes with the two 8-byte MIC halves swapped.
+	WifiWpa wt = w;
+	wt.gtkCipher = WIFI_WMI_CIPHER_TKIP;
+	wt.gtkLen = 32;
+	for(unsigned i = 0; i < 32; i++) wt.gtk[i] = (uint8_t)(0x10 + i);
+	wifiWpaBuildAddKey(&wt, true, add);
+	CHECK(add[1] == WIFI_WMI_CIPHER_TKIP && add[2] == 1 && add[3] == 32);
+	for(unsigned i = 0; i < 16; i++) CHECK(add[12 + i] == (uint8_t)(0x10 + i));
+	for(unsigned i = 0; i < 8; i++) CHECK(add[12 + 16 + i] == (uint8_t)(0x10 + 24 + i));
+	for(unsigned i = 0; i < 8; i++) CHECK(add[12 + 24 + i] == (uint8_t)(0x10 + 16 + i));
 	CHECK(add[44] == 3);
 }
 

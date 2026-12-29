@@ -22,6 +22,10 @@ gcc -std=c99 -O2 -g -Wall -Wextra -Werror -I../../libraries/libn3ds/include \
 	test_wifi_net.c ../../libraries/libn3ds/source/arm11/drivers/wifi/wifi_net.c \
 	-o test_wifi_net
 ./test_wifi_net
+gcc -std=c99 -O2 -g -Wall -Wextra -Werror -I../../include -I../../libraries/libn3ds/include \
+	test_wifi_rfu.c ../../source/arm11/wifi_rfu.c ../../source/arm11/rfu_udp.c \
+	-o test_wifi_rfu
+./test_wifi_rfu
 gcc -std=c99 -O2 -g -Wall -Wextra -Werror -I../../libraries/libn3ds/include \
 	test_wpa.c ../../libraries/libn3ds/source/arm11/drivers/wifi/wifi_wpa.c \
 	../../libraries/libn3ds/source/arm11/drivers/wifi/wifi_crypto.c \

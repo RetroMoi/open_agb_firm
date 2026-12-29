@@ -111,8 +111,9 @@ static uint32_t buildIpUdp(uint8_t *f, const uint8_t *dstMac, const uint8_t *src
 	return 14 + 20 + 8 + plen;
 }
 
-static uint32_t buildDhcpReply(uint8_t *f, const uint8_t *staMac, const uint8_t *apMac,
-                               uint32_t serverIp, uint32_t yiaddr, uint8_t msgType)
+static uint32_t buildDhcpReplyEx(uint8_t *f, const uint8_t *staMac, const uint8_t *apMac,
+                                 uint32_t serverIp, uint32_t yiaddr, uint8_t msgType,
+                                 bool unicast)
 {
 	uint8_t dh[300];
 	memset(dh, 0, sizeof(dh));
@@ -130,7 +131,14 @@ static uint32_t buildDhcpReply(uint8_t *f, const uint8_t *staMac, const uint8_t 
 	dh[o++] = 3; dh[o++] = 4; wr32(dh + o, serverIp); o += 4;
 	dh[o++] = 255;
 	const uint8_t bcast[6] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
-	return buildIpUdp(f, bcast, apMac, serverIp, 0xFFFFFFFFu, 67, 68, dh, sizeof(dh), false);
+	return buildIpUdp(f, unicast ? staMac : bcast, apMac, serverIp,
+	                  unicast ? yiaddr : 0xFFFFFFFFu, 67, 68, dh, sizeof(dh), false);
+}
+
+static uint32_t buildDhcpReply(uint8_t *f, const uint8_t *staMac, const uint8_t *apMac,
+                               uint32_t serverIp, uint32_t yiaddr, uint8_t msgType)
+{
+	return buildDhcpReplyEx(f, staMac, apMac, serverIp, yiaddr, msgType, false);
 }
 
 static void testDhcpArpUdp(void)
@@ -277,10 +285,37 @@ static void testDhcpRetryAndFail(void)
 	CHECK(g_capCount == 6);
 }
 
+static void testDhcpUnicastReplyBeforeIp(void)
+{
+	const uint8_t staMac[6] = {0x02,0x00,0x00,0x00,0x00,0x09};
+	const uint8_t apMac[6] = {0x02,0xAA,0xBB,0xCC,0xDD,0xEF};
+	const uint32_t serverIp = 0xC0A80101u;
+	const uint32_t staIp = 0xC0A80140u;
+	WifiNet net;
+	g_capCount = 0;
+	wifiNetInit(&net, staMac, 47800, txCapture, NULL, NULL, NULL);
+	CHECK(wifiNetStartDhcp(&net, 0));
+	CHECK(findDhcpDiscover());
+	// Some DHCP servers ignore the broadcast flag and unicast OFFER/ACK to
+	// the offered address while the client still has 0.0.0.0 configured.
+	g_capCount = 0;
+	uint8_t f[1600];
+	uint32_t n = buildDhcpReplyEx(f, staMac, apMac, serverIp, staIp, 2, true);
+	CHECK(wifiNetHandleFrame(&net, f, n, 100));
+	CHECK(g_capCount == 1); // DHCPREQUEST
+	CHECK(rd16(g_cap[0] + 14 + 20 + 2) == 67);
+	g_capCount = 0;
+	n = buildDhcpReplyEx(f, staMac, apMac, serverIp, staIp, 5, true);
+	CHECK(wifiNetHandleFrame(&net, f, n, 200));
+	CHECK(wifiNetIsBound(&net) && wifiNetIp(&net) == staIp);
+	CHECK(g_capCount == 0); // no ARP or extra frame on plain ACK
+}
+
 int main(void)
 {
 	testDhcpArpUdp();
 	testDhcpRetryAndFail();
+	testDhcpUnicastReplyBeforeIp();
 	if(g_failures)
 	{
 		printf("%u FAILURE(S)\n", g_failures);
