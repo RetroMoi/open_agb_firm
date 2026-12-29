@@ -301,10 +301,12 @@ Plano aprovado (W0..W6), detalhado na conversa de 29/12:
   [DHCP broadcast+unicast], wifi_rfu, wpa [replay M3/M4 + TKIP], station
   [aberto+WPA2 com M3 replay 2 e UDP pós-ready]); suíte completa do emulador
   verde **`EXIT=0`** na rodada W4 anterior (log
-  `C:\Users\santa\AppData\Local\Temp\opencode\emu_suite_w4.log`), reexecutada
-  com o novo `test_wifi_wireless.py` (log
-  `...\emu_suite_w4b.log`). Firmware release `NO_DEBUG=1` compila sem
-  warnings — **195.072 bytes**, SHA-256
+  `C:\Users\santa\AppData\Local\Temp\opencode\emu_suite_w4.log`) e
+  reexecutada com o novo `test_wifi_wireless.py`: **`EXIT=0`** (log
+  `...\emu_suite_w4b.log`; test_demo 6/6, test_wireless 5/5, linkwireless
+  2/2, linkwireless_ir 1/1, udp_wireless 2/2, **wifi_wireless 2/2**,
+  shim_diag 1/1, perf_probe 2/2, hazards, irq_trap_lr). Firmware release
+  `NO_DEBUG=1` compila sem warnings — **195.072 bytes**, SHA-256
   `FD8D4720A087C3200CE320AC2A205BCAC1F059150D5EBD874742C17F2EA120E0`, shim
   `A1A7B5…` embutido em `0x28000` (corpo idêntico).
 - **Gate físico W4/W5 ainda pendente** (precisa do usuário): copiar
