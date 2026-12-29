@@ -226,6 +226,13 @@ probe no hardware; alternativa: reduzir/realocar a área do shim.
   SIO, RFU comstate/fila, rede/Link7). O teste completo host+cliente verifica
   snapshot válido e `seq` avançando no host, e que o cliente sem flag não
   envia nada.
+- `test_perf_probe.py` — roda `tools/probe/perf_probe/perf_probe.gba` no GBA
+  virtual com injeção de teclas e valida o `PerfProbeResult` na SRAM: 60
+  VBlanks/IRQs, IRQs de Timer3 (~1 kHz), Timer0 de frames, loop de CPU, DMA3
+  de 16 KiB, mudanças de `KEYINPUT` e leituras de `SIOCNT`. Roda duas vezes:
+  sem shim (leitura SIO nativa, ~6 ticks para 64 leituras) e com o shim
+  instalado/patcheado (traps SWI, ~266 ticks); confirma `trapCount>=64` no
+  estado EWRAM do shim.
 - `tools/link_test/rfu_link_test.c` (`make test-rfu`): teste host puro dos
   comandos RFU no `LinkChannel`/`LinkRfu` (unicast, broadcast, retry cache,
   erros, overflow de fila, flag `LINK_INFO_FLAG_SHIM_DIAG` e armazenamento de

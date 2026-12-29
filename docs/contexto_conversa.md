@@ -724,6 +724,21 @@ Consequências práticas (seguir sempre):
           1/1`, IR `1/1`, `shim_diag 1/1`, hazards, `irq_trap_lr`) verdes.
           Próximo passo físico: testar este firmware **release** e enviar o novo
           `boot_debug.txt` (fases/ms) + `ir_debug.txt` se o boot ainda demorar.
+      - **29/12 — probe de desempenho/baseline (Fase 0)**:
+        `tools/probe/perf_probe/` (`perf_probe.gba`, 56.884 bytes, libgba) +
+        `tools/probe/read_perf_sav.py` + `tools/emu/test_perf_probe.py`
+        (adicionado à suíte). Mede 60 VBlanks com IRQ de VBlank e Timer3
+        (~1 kHz), Timer0 de frames (16384 Hz), loop de CPU em ~1 frame,
+        cópia DMA3 de 16 KiB verificada, amostragem de `KEYINPUT` (fase com
+        prompt para pressionar botões) e custo de 64 leituras de `SIOCNT`
+        (traps do shim quando `wirelessShim=true`), salvando
+        `PerfProbeResult` (20 u32, FNV-1a) na SRAM (`SRAM_V113`). No emulador:
+        `perf_probe` PASS (`vb=60 t3=1023 frameTicks=16379 cpuIters=46608
+        dmaTicks=0 inputChanges=4 sioTicks=6`); `perf_probe_shim` PASS
+        (`sioTicks=266`, `trapCount>=64`, ~4,2x mais custo que a leitura nativa
+        no modelo virtual). No hardware, rodar com `wirelessShim=false` e
+        `wirelessShim=true` e ler o `.sav` com `read_perf_sav.py` para a matriz
+        de baseline do Goal.
       - **Próximo teste físico (pedir ao usuário)**: backup do firm atual no SD
         → copiar este `open_agb_firm.firm`; `config.ini` com
         `[advanced] wirelessShim=true` e `irDebugLog=true`; (a) Emerald/FireRed
