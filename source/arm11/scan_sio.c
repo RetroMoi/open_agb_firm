@@ -48,7 +48,13 @@
 // keep enough slots that real pending states are not displaced, and never
 // evict an existing state when the table is full (see pendingRecord).
 #define PEND_SLOTS      1024u
+#define PEND_BUCKETS    2048u // chained hash buckets (load factor <= 0.5)
 #define PEND_BLOOM_WORDS 2048u // 65536 bits: fast negative filter for misses
+// Rebuild the Bloom filter from the live pending table after this many inserts
+// (the filter is never cleared on take, so without rebuilding it saturates
+// after tens of thousands of inserts from data interpreted as code and every
+// lookup becomes a false positive).
+#define PEND_BLOOM_REBUILD 2048u
 #define REG_COUNT       13u
 #define REG_MAX_VALS    4u
 
@@ -61,7 +67,10 @@ typedef struct
 typedef struct
 {
 	Regs regs;
-} Pending;
+	uint32_t addr;
+	uint16_t next;     // next node in bucket / free list, 0xFFFF = end
+	uint16_t pad;
+} PendNode;
 
 typedef struct
 {
@@ -71,10 +80,12 @@ typedef struct
 	SioScanList *out;
 	uint8_t mode;
 	uint32_t curAddr;
-	uint32_t pendUsed;                 // occupied slots in pendAddr
-	uint32_t pendAddr[PEND_SLOTS];     // 0xFFFFFFFF = empty; hot L1 lookup table
+	uint32_t pendUsed;                 // live nodes in pendNodes
+	uint32_t pendInsSinceRebuild;      // inserts since the last Bloom rebuild
+	uint16_t pendFreeHead;             // free node list, 0xFFFF = empty
+	uint16_t pendHead[PEND_BUCKETS];   // bucket heads (node index), 0xFFFF = empty
 	uint32_t pendBloom[PEND_BLOOM_WORDS]; // 65536-bit Bloom filter (set on insert)
-	Regs pendRegs[PEND_SLOTS];         // payload, only touched on record/merge/take
+	PendNode pendNodes[PEND_SLOTS];    // payload, only touched on record/merge/take
 } Ctx;
 
 // The scanner workspace (mostly the 1024-entry pending table, ~233 KiB) is
@@ -231,19 +242,24 @@ static void regsMerge(Regs *dst, const Regs *src)
 // ---------------------------------------------------------------------------
 // Pending branch-target states (forward branches only).
 // ---------------------------------------------------------------------------
-// The address table is kept separate from the payload (Regs, 224 bytes per
-// slot) so pendingTake/pendingRecord only touch a 4 KiB array on the common
-// miss path. Keeping addr inside the 233 KiB payload table made every lookup
-// probe a different cache line: the linear scanner does one lookup per
-// instruction (12.6M for a 16 MiB ROM), which made a 16 MiB scan take tens of
-// seconds on the ARM11.
+// Pending states live in a chained hash table: the bucket heads (4 KiB) are
+// separate from the nodes (Regs + addr + next, ~232 bytes each) so lookup and
+// insert touch only the bucket array plus one node. The linear scanner does one
+// lookup per instruction (12.6M for a 16 MiB ROM), so the common miss path is a
+// Bloom filter test on an 8 KiB array and nothing else. An open-addressed table
+// was previously used, but linear probing at load factor ~1 made every insert
+// scan all 1024 slots (~72M probe iterations for FireRed); chains stay O(1).
 static void pendingClear(Ctx *c)
 {
-	for(uint32_t i = 0; i < PEND_SLOTS; i++)
-		c->pendAddr[i] = 0xFFFFFFFFu;
+	for(uint32_t i = 0; i < PEND_BUCKETS; i++)
+		c->pendHead[i] = 0xFFFFu;
 	for(uint32_t i = 0; i < PEND_BLOOM_WORDS; i++)
 		c->pendBloom[i] = 0u;
+	for(uint32_t i = 0; i < PEND_SLOTS; i++)
+		c->pendNodes[i].next = (uint16_t)((i + 1u < PEND_SLOTS) ? (i + 1u) : 0xFFFFu);
+	c->pendFreeHead = 0u;
 	c->pendUsed = 0u;
+	c->pendInsSinceRebuild = 0u;
 }
 
 // Bloom filter bits for an address. The filter has no false negatives and is
@@ -252,32 +268,47 @@ static void pendingClear(Ctx *c)
 // just falls through to the exact probe. Without it, once the 1024 slots fill
 // with unreached bogus states from data interpreted as code, every miss scans
 // all 1024 slots (12.6M lookups per 16 MiB ROM -> tens of seconds on ARM11).
-static inline uint32_t pendBloomIdx1(uint32_t addr)
+// Two 16-bit indices from one multiply: this runs once per scanned instruction
+// (12.6M times for a 16 MiB ROM), so saving the second multiply matters on the
+// in-order ARM11. The filter is kept sparse by pendBloomRebuild().
+static inline void pendBloomIdx(uint32_t addr, uint32_t *i1, uint32_t *i2)
 {
 	const uint32_t h = addr * 2654435761u;
-	return (h >> 16) & 65535u;
-}
-
-static inline uint32_t pendBloomIdx2(uint32_t addr)
-{
-	const uint32_t h = (addr ^ 0x9E3779B9u) * 2246822519u;
-	return (h >> 16) & 65535u;
+	*i1 = h >> 16;
+	*i2 = (h ^ (h >> 16)) & 0xFFFFu;
 }
 
 static inline void pendBloomAdd(Ctx *c, uint32_t addr)
 {
-	const uint32_t i1 = pendBloomIdx1(addr);
-	const uint32_t i2 = pendBloomIdx2(addr);
+	uint32_t i1, i2;
+	pendBloomIdx(addr, &i1, &i2);
 	c->pendBloom[i1 >> 5] |= 1u << (i1 & 31u);
 	c->pendBloom[i2 >> 5] |= 1u << (i2 & 31u);
 }
 
 static inline bool pendBloomMaybe(const Ctx *c, uint32_t addr)
 {
-	const uint32_t i1 = pendBloomIdx1(addr);
-	const uint32_t i2 = pendBloomIdx2(addr);
+	uint32_t i1, i2;
+	pendBloomIdx(addr, &i1, &i2);
 	return ((c->pendBloom[i1 >> 5] >> (i1 & 31u)) & 1u) &&
 	       ((c->pendBloom[i2 >> 5] >> (i2 & 31u)) & 1u);
+}
+
+static inline uint32_t pendBucket(uint32_t addr)
+{
+	return (addr * 2654435761u) >> 21; // 2048 buckets
+}
+
+static void pendBloomRebuild(Ctx *c)
+{
+	for(uint32_t i = 0; i < PEND_BLOOM_WORDS; i++)
+		c->pendBloom[i] = 0u;
+	for(uint32_t b = 0; b < PEND_BUCKETS; b++)
+	{
+		for(uint32_t n = c->pendHead[b]; n != 0xFFFFu; n = c->pendNodes[n].next)
+			pendBloomAdd(c, c->pendNodes[n].addr);
+	}
+	c->pendInsSinceRebuild = 0u;
 }
 
 static void pendingRecord(Ctx *c, uint32_t target, const Regs *r)
@@ -291,52 +322,58 @@ static void pendingRecord(Ctx *c, uint32_t target, const Regs *r)
 	if(target >= end || end - target < need) return;
 	if(c->mode == SIO_SCAN_MODE_THUMB ? (target & 1u) : (target & 3u)) return;
 
-	// Full table: a target that the Bloom filter rules out cannot be merged,
-	// and there is no empty slot to insert into, so skip the 1024-slot probe.
-	if(c->pendUsed >= PEND_SLOTS && !pendBloomMaybe(c, target)) return;
+	if(c->pendInsSinceRebuild >= PEND_BLOOM_REBUILD)
+		pendBloomRebuild(c);
 
-	const uint32_t h = (target * 2654435761u) & (PEND_SLOTS - 1u);
-	int32_t empty = -1;
-	for(uint32_t i = 0; i < PEND_SLOTS; i++)
+	const uint32_t b = pendBucket(target);
+	// The Bloom filter has no false negatives: if the target is definitely not
+	// pending there is no chain to search, only the insert below.
+	if(pendBloomMaybe(c, target))
 	{
-		const uint32_t slot = (h + i) & (PEND_SLOTS - 1u);
-		const uint32_t a = c->pendAddr[slot];
-		if(a == target)
+		for(uint32_t n = c->pendHead[b]; n != 0xFFFFu; n = c->pendNodes[n].next)
 		{
-			// Merge possible values from all known predecessors.
-			regsMerge(&c->pendRegs[slot], r);
-			return;
+			if(c->pendNodes[n].addr == target)
+			{
+				// Merge possible values from all known predecessors.
+				regsMerge(&c->pendNodes[n].regs, r);
+				return;
+			}
 		}
-		if(empty < 0 && a == 0xFFFFFFFFu) empty = (int32_t)slot;
 	}
 
 	// Drop the new state if the table is full instead of evicting an older
 	// (possibly real) pending state.
-	if(empty < 0) return;
-	c->pendAddr[empty] = target;
-	c->pendRegs[empty] = *r;
+	if(c->pendFreeHead == 0xFFFFu) return;
+	const uint32_t slot = c->pendFreeHead;
+	PendNode *const node = &c->pendNodes[slot];
+	c->pendFreeHead = node->next;
+	node->addr = target;
+	node->regs = *r;
+	node->next = c->pendHead[b];
+	c->pendHead[b] = (uint16_t)slot;
 	c->pendUsed++;
 	pendBloomAdd(c, target);
+	c->pendInsSinceRebuild++;
 }
 
 static bool pendingTake(Ctx *c, uint32_t addr, Regs *r)
 {
 	if(!pendBloomMaybe(c, addr)) return false;
 
-	const uint32_t h = (addr * 2654435761u) & (PEND_SLOTS - 1u);
-	for(uint32_t i = 0; i < PEND_SLOTS; i++)
+	const uint32_t b = pendBucket(addr);
+	uint32_t prev = 0xFFFFu;
+	for(uint32_t n = c->pendHead[b]; n != 0xFFFFu; prev = (uint16_t)n, n = c->pendNodes[n].next)
 	{
-		const uint32_t slot = (h + i) & (PEND_SLOTS - 1u);
-		const uint32_t a = c->pendAddr[slot];
-		if(a == addr)
-		{
-			*r = c->pendRegs[slot];
-			c->pendAddr[slot] = 0xFFFFFFFFu;
-			c->pendUsed--;
-			c->out->pendingHits++;
-			return true;
-		}
-		if(a == 0xFFFFFFFFu) break;
+		PendNode *const node = &c->pendNodes[n];
+		if(node->addr != addr) continue;
+		*r = node->regs;
+		if(prev == 0xFFFFu) c->pendHead[b] = node->next;
+		else                c->pendNodes[prev].next = node->next;
+		node->next = c->pendFreeHead;
+		c->pendFreeHead = (uint16_t)n;
+		c->pendUsed--;
+		c->out->pendingHits++;
+		return true;
 	}
 	return false;
 }
@@ -1159,33 +1196,66 @@ uint32_t sioScanRom(const uint8_t *rom, uint32_t size, uint32_t base, SioScanLis
 	list->dropped = 0;
 	list->pendingHits = 0;
 
-	// ARM pass (word aligned).
+	// ARM pass (word aligned). Fast path reads aligned 32-bit words directly
+	// instead of four byte loads + bounds checks per instruction.
 	c->mode = SIO_SCAN_MODE_ARM;
 	pendingClear(c);
 	Regs regs;
 	regsReset(&regs);
-	for(uint32_t addr = base & ~3u; addr - base + 4u <= size; addr += 4u)
+	if(((base | (uintptr_t)rom) & 3u) == 0u && size >= 4u)
 	{
-		c->curAddr = addr;
-		Regs pend;
-		if(pendingTake(c, addr, &pend)) regsMerge(&regs, &pend);
-		uint32_t insn;
-		if(!rd32(c, addr, &insn)) continue;
-		armStep(c, addr, insn, &regs);
+		const uint32_t *const words = (const uint32_t*)(const void*)rom;
+		const uint32_t nwords = size >> 2;
+		for(uint32_t i = 0; i < nwords; i++)
+		{
+			const uint32_t addr = base + (i << 2);
+			c->curAddr = addr;
+			Regs pend;
+			if(pendingTake(c, addr, &pend)) regsMerge(&regs, &pend);
+			armStep(c, addr, words[i], &regs);
+		}
+	}
+	else
+	{
+		for(uint32_t addr = base & ~3u; addr - base + 4u <= size; addr += 4u)
+		{
+			c->curAddr = addr;
+			Regs pend;
+			if(pendingTake(c, addr, &pend)) regsMerge(&regs, &pend);
+			uint32_t insn;
+			if(!rd32(c, addr, &insn)) continue;
+			armStep(c, addr, insn, &regs);
+		}
 	}
 
 	// Thumb pass (halfword aligned).
 	c->mode = SIO_SCAN_MODE_THUMB;
 	pendingClear(c);
 	regsReset(&regs);
-	for(uint32_t addr = base & ~1u; addr - base + 2u <= size; addr += 2u)
+	if(((base | (uintptr_t)rom) & 1u) == 0u && size >= 2u)
 	{
-		c->curAddr = addr;
-		Regs pend;
-		if(pendingTake(c, addr, &pend)) regsMerge(&regs, &pend);
-		uint16_t hw;
-		if(!rd16(c, addr, &hw)) continue;
-		thumbStep(c, addr, hw, &regs);
+		const uint16_t *const half = (const uint16_t*)(const void*)rom;
+		const uint32_t nhalf = size >> 1;
+		for(uint32_t i = 0; i < nhalf; i++)
+		{
+			const uint32_t addr = base + (i << 1);
+			c->curAddr = addr;
+			Regs pend;
+			if(pendingTake(c, addr, &pend)) regsMerge(&regs, &pend);
+			thumbStep(c, addr, half[i], &regs);
+		}
+	}
+	else
+	{
+		for(uint32_t addr = base & ~1u; addr - base + 2u <= size; addr += 2u)
+		{
+			c->curAddr = addr;
+			Regs pend;
+			if(pendingTake(c, addr, &pend)) regsMerge(&regs, &pend);
+			uint16_t hw;
+			if(!rd16(c, addr, &hw)) continue;
+			thumbStep(c, addr, hw, &regs);
+		}
 	}
 
 	const uint32_t count = list->count;

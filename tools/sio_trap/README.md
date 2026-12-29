@@ -104,6 +104,23 @@ wsl -d Ubuntu -u root -- bash /mnt/c/Users/santa/open_agb_firm/tools/sio_trap/ru
 | LinkWireless_prof_code_iwram | 868 | 1222 | 354 |
 | LinkUniversal_full | 836 | 1140 | 304 |
 
+Otimizações de desempenho (29/12): a tabela de pendências agora é um hash
+encadeado (2048 buckets, 1024 nós) em vez de endereçamento aberto com sondagem
+linear (que fazia ~72 milhões de iterações de probe no FireRed de 16 MiB e
+~88 milhões no Emerald, mesmo com o Bloom); o filtro Bloom é reconstruído a
+cada 2048 inserções a partir dos nós vivos (antes saturava e virava falso
+positivo em quase toda consulta); o Bloom usa um único multiply (dois índices
+de 16 bits); e as varreduras ARM/Thumb leem palavras/halfwords alinhadas
+diretamente. No host o FireRed caiu de ~0,30 s para ~0,22 s; no ARM11 a
+eliminação dos probes deve dominar (é um loop de 1024 iterações por insert).
+A saída mudou em 1–3 sites apenas em regiões de dados interpretados como
+código (FireRed/Emerald), mantendo todos os sites RFU reais (ex.: `E594E000`
+em FireRed `0x081DFD44` / Emerald `0x082E35D8`); `run_scan_all.sh` continua
+com `missing=0` em todas as ROMs de referência. Além disso, o firmware de teste
+no hardware estava sendo compilado em modo **debug** (`-fno-inline` +
+stack protector do `arm11/Makefile`); para hardware usar build
+`NO_DEBUG=1` (release).
+
 Além dos estados pendentes de branch, o scanner C preserva os registradores
 **callee-saved (r4-r11)** através de chamadas `BL/BLX` (só limpa r0-r3/r12),
 pois o GCC guarda endereços-base de SIO neles antes de chamadas (ex.:

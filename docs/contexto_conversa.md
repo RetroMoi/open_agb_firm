@@ -688,6 +688,42 @@ Consequências práticas (seguir sempre):
         (`blobSize=15008`, corpo idêntico). Inclui `ebb868c` (scanner rápido),
         `869d7f4` (LR_irq em trap de ISR) e os diagnósticos acima; o firmware
         20:03 no SD **não** tinha `869d7f4` nem `ebb868c`.
+      - **29/12 — primeiro teste físico do firmware novo (boot_debug enviados)**:
+        - N3DS XL (`boot_debug N3DSXL.txt`): `rom=16777216 wirelessShim=1
+          linkChannel=1 irDebugLog=1 colorProfile=0`, `source=2 handler=09F00020
+          scanCycles=574882836 scanMs=2144`, `count=135 dropped=0
+          pendingHits=69454 cap=2048 retried=0 v3=1 thumbCls=36 armCls=13
+          mallocFail=0` → FireRed V1.1 (16 MiB) rodou com wirelessShim=true;
+          scanner OK, tabela v3 (49 classes).
+        - 3DS XL (`boot_debug 3DSXL.txt`): `rom=1048576`, `scanCycles=175162399
+          scanMs=653`, `count=1205 dropped=0 pendingHits=2248`, `v3=1
+          thumbCls=97 armCls=17` → LinkWireless_demo (1 MiB) rodou; scanner OK.
+        - Relato do usuário: **"a rom está rodando, mas demora MUITO para dar
+          boot; não presenciei lentidão durante o jogo, só para inicializar"**.
+          Diagnóstico: (a) o firmware testado foi compilado com `make` (debug):
+          o `arm11/Makefile` em modo debug usa `-fno-inline` +
+          `-fstack-protector-strong` (e sem LTO), deixando o scanner e o core1
+          bem mais lentos; (b) `scanMs` antigo assumia 268 MHz fixos — em New
+          3DS o clock pode ser 804 MHz (`PDN lgr_socmode`), então o valor real
+          pode ser 3x menor que o mostrado; (c) o scanner ainda fazia ~72M
+          iterações de probe linear no FireRed e ~88M no Emerald (Bloom
+          saturava sem rebuild).
+        - **Correções (29/12, commit seguinte)**: `source/arm11/scan_sio.c`
+          passou a usar hash encadeado (2048 buckets, 1024 nós), Bloom
+          reconstruído a cada 2048 inserções, Bloom com 1 multiply e leituras
+          alinhadas diretas de words/halfwords; saída idêntica nas demos e
+          difere só em 1–3 sites de dados no FireRed/Emerald (sites RFU reais
+          preservados; `run_scan_all.sh` missing=0). `open_agb_firm.c`:
+          `boot_debug.txt` agora loga `build` (release/debug), `cpuMhz` e
+          ciclos/ms de cada fase (`load`, `patch`, `scan`, `prepare`).
+          **Firmware release** (`NO_DEBUG=1`) 158.208 bytes (29/12 10:04),
+          SHA-256 `FCCE8A40B665B8662D877BC998FCC3471BF9871D9A81DD1F69FC04269F0EC8D5`;
+          `shim/shim.bin` 15.008 bytes (SHA `F54F...`), embutido em `0x1FC10`.
+          Suítes: `run_scan_all.sh` (probes/demos, missing=0), host shim,
+          `link_test` rfu/ir, emulador completo (`6/6`, `5/5`, `linkwireless
+          1/1`, IR `1/1`, `shim_diag 1/1`, hazards, `irq_trap_lr`) verdes.
+          Próximo passo físico: testar este firmware **release** e enviar o novo
+          `boot_debug.txt` (fases/ms) + `ir_debug.txt` se o boot ainda demorar.
       - **Próximo teste físico (pedir ao usuário)**: backup do firm atual no SD
         → copiar este `open_agb_firm.firm`; `config.ini` com
         `[advanced] wirelessShim=true` e `irDebugLog=true`; (a) Emerald/FireRed

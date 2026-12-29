@@ -38,6 +38,7 @@
 #include "arm11/oaf_link.h"
 #include "arm11/drivers/lgy11.h"
 #include "arm11/drivers/performance_monitor.h"
+#include "arm11/drivers/pdn.h"
 #include "drivers/pxi.h"
 #include "ipc_handler.h"
 #include "kernel.h"
@@ -165,7 +166,9 @@ typedef struct
 	u32 romSize;
 	u32 source;      // 0 = none, 1 = OAFLRFU1 descriptor, 2 = C scanner, 3 = OAFLSWH1 hook.
 	u32 handler;
-	u32 scanCycles;
+	u32 buildRelease; // 1 = NO_DEBUG=1 (release), 0 = debug (-fno-inline, stack protector).
+	u32 cpuMhz;      // Actual ARM11 clock from PDN lgr_socmode (268/536/804).
+	u32 loadCycles, patchCycles, scanCycles, prepareCycles;
 	u32 count, dropped, pendingHits, cap, retried;
 	u32 v3, thumbCls, armCls, mallocFail;
 } ShimBootDiag;
@@ -578,10 +581,27 @@ Result oafInitAndRun(void)
 			if(romFilePath == NULL) { res = RES_OUT_OF_MEM; break; }
 			strcpy(romFilePath, filePath);
 
+			// Enable the cycle counter once for the whole boot breakdown.
+			ShimBootDiag bootDiag;
+			memset(&bootDiag, 0, sizeof(bootDiag));
+#ifdef NDEBUG
+			bootDiag.buildRelease = 1u;
+#endif
+			const u16 socmode = (u16)(getPdnRegs()->lgr_socmode & SOCMODE_MASK);
+			const u32 cpuMhz = (socmode == SOCMODE_LGR2_804MHZ) ? 804u :
+			                   (socmode == SOCMODE_LGR1_536MHZ) ? 536u : 268u;
+			bootDiag.cpuMhz = cpuMhz;
+			const u32 pmnc = __getPmnc();
+			__setPmnc(PM_CCNT_RST | PM_CCNT_NODIV | PM_EN);
+			const u32 bootStart = __getCcnt();
+
 			// Load the ROM file.
 			u32 romSize;
 			res = loadGbaRom(filePath, &romSize);
 			if(res != RES_OK) break;
+			const u32 loadEnd = __getCcnt();
+			bootDiag.loadCycles = loadEnd - bootStart;
+			bootDiag.romSize = romSize;
 
 			// Load the per-game config.
 			rom2GameCfgPath(filePath);
@@ -600,17 +620,13 @@ Result oafInitAndRun(void)
 
 			patchRom(romFilePath, &romSize);
 			free(romFilePath);
+			const u32 patchEnd = __getCcnt();
+			bootDiag.patchCycles = patchEnd - loadEnd;
 
 			// Probe 4: shim RFU (descritor OAFLRFU1 + tabela de sites) ou probe 3
 			// (descritor OAFLSWH1). Com wirelessShim=true, qualquer ROM e'
 			// varrida pelo scanner C (tabela v3/v2). O hook SWI via PXI e'
 			// instalado apos o switchMode.
-			ShimBootDiag bootDiag;
-			memset(&bootDiag, 0, sizeof(bootDiag));
-			bootDiag.romSize = romSize;
-			const u32 pmnc = __getPmnc();
-			__setPmnc(PM_CCNT_RST | PM_CCNT_NODIV | PM_EN);
-			const u32 scanStart = __getCcnt();
 			u32 swiHookAddr = setupRfuShim((const u32*)LGY_ROM_LOC, romSize);
 			if(swiHookAddr != 0u) bootDiag.source = 1u;
 			if(swiHookAddr == 0u && g_oafConfig.wirelessShim)
@@ -623,10 +639,9 @@ Result oafInitAndRun(void)
 				swiHookAddr = findSwiHookHandler((const u32*)LGY_ROM_LOC, romSize);
 				if(swiHookAddr != 0u) bootDiag.source = 3u;
 			}
-			bootDiag.scanCycles = __getCcnt() - scanStart;
-			__setPmnc(pmnc);
+			const u32 shimEnd = __getCcnt();
+			bootDiag.scanCycles = shimEnd - patchEnd;
 			bootDiag.handler = swiHookAddr;
-			if(g_oafConfig.irDebugLog) writeBootDebugLog(&bootDiag);
 
 			// Set audio output and volume.
 			CODEC_setAudioOutput(g_oafConfig.audioOut);
@@ -634,6 +649,9 @@ Result oafInitAndRun(void)
 
 			// Prepare ARM9 for GBA mode + save loading.
 			res = LGY_prepareGbaMode(g_oafConfig.directBoot, saveType, filePath);
+			bootDiag.prepareCycles = __getCcnt() - shimEnd;
+			__setPmnc(pmnc);
+			if(g_oafConfig.irDebugLog) writeBootDebugLog(&bootDiag);
 			if(res == RES_OK)
 			{
 				// The link channel needs core 1 which is otherwise used for color profiles.
@@ -673,16 +691,24 @@ static void writeBootDebugLog(const ShimBootDiag *const bd)
 {
 	char buf[512];
 	memset(buf, ' ', sizeof(buf)); // avoid stale tail (fsQuickWrite doesn't truncate)
-	// CPU_FREQ = 268111856 Hz (see arm11/drivers/timer.h, TIMER_BASE_FREQ * 2).
-	const u32 scanMs = bd->scanCycles / 268112u;
+	const u32 cycPerMs = bd->cpuMhz * 1000u;
+	const u32 div = cycPerMs ? cycPerMs : 268000u;
+	const u32 loadMs = bd->loadCycles / div;
+	const u32 patchMs = bd->patchCycles / div;
+	const u32 scanMs = bd->scanCycles / div;
+	const u32 prepMs = bd->prepareCycles / div;
 	const u32 n = ee_snprintf(buf, sizeof(buf),
-		"boot rom=%u wirelessShim=%u linkChannel=%u irDebugLog=%u colorProfile=%u\n"
-		"shim source=%u handler=%08X scanCycles=%u scanMs=%u\n"
+		"boot rom=%u wirelessShim=%u linkChannel=%u irDebugLog=%u colorProfile=%u build=%u cpuMhz=%u\n"
+		"shim source=%u handler=%08X cycles load=%u patch=%u scan=%u prepare=%u ms load=%u patch=%u scan=%u prepare=%u\n"
 		"scan count=%u dropped=%u pendingHits=%u cap=%u retried=%u v3=%u thumbCls=%u armCls=%u mallocFail=%u\n",
 		(unsigned)bd->romSize, (unsigned)g_oafConfig.wirelessShim,
 		(unsigned)g_oafConfig.linkChannel, (unsigned)g_oafConfig.irDebugLog,
 		(unsigned)(g_oafConfig.linkChannel ? 0u : g_oafConfig.colorProfile),
-		(unsigned)bd->source, (unsigned)bd->handler, (unsigned)bd->scanCycles, (unsigned)scanMs,
+		(unsigned)bd->buildRelease, (unsigned)bd->cpuMhz,
+		(unsigned)bd->source, (unsigned)bd->handler,
+		(unsigned)bd->loadCycles, (unsigned)bd->patchCycles,
+		(unsigned)bd->scanCycles, (unsigned)bd->prepareCycles,
+		(unsigned)loadMs, (unsigned)patchMs, (unsigned)scanMs, (unsigned)prepMs,
 		(unsigned)bd->count, (unsigned)bd->dropped, (unsigned)bd->pendingHits,
 		(unsigned)bd->cap, (unsigned)bd->retried, (unsigned)bd->v3,
 		(unsigned)bd->thumbCls, (unsigned)bd->armCls, (unsigned)bd->mallocFail);
