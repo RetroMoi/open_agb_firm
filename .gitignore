@@ -36,3 +36,4 @@
 /tools/link_test/rfu_link_test
 /tools/link_test/ir_link_test
 /tools/wifi/test_rfu_udp
+/tools/wifi/test_ar6014_boot
