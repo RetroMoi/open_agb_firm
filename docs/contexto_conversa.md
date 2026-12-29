@@ -9,6 +9,51 @@
 
 ---
 
+## 0.0 Decisão de escopo (2026-12-29): transporte Wi‑Fi via AP 2,4 GHz
+
+O usuário considerou o IR inaceitável pela proximidade física (sensores frente
+a frente durante toda a sessão) e pediu para **usar a placa wireless do 3DS**,
+via **AP 2,4 GHz** (roteador ou hotspot; WPA2‑PSK/AES ou aberto), com
+**todos os modelos de 3DS compatíveis** (Old 3DS, 3DS XL, 2DS, New 3DS,
+New 3DS XL, New 2DS XL — mesmo Atheros AR6014/AR6014G em SDIO `0x10122000`).
+
+Plano aprovado (W0..W6), detalhado na conversa de 29/12:
+- **W0**: abstração de transporte no ARM11 (`rfu_transport`) + backend
+  UDP virtual (C portátil RFU1‑sobre‑datagrama, HAL de sockets no host,
+  testes no emulador com dois processos/sessões via UDP real; 3 nós).
+- **W1**: extrator `tools/wifi/extract_nwm.py` (`.code` descriptografado da
+  NWM `00040130/00002D02` → `stubdata/stubcode/database/main_typeN.bin` +
+  manifesto) e loader no `open_agb_firm` a partir de
+  `/3ds/open_agb_firm/wifi/` (blobs da Nintendo NÃO vão para o repo).
+- **W2**: driver AR6014 no `libn3ds` (branch `oaf-wireless-probe`):
+  completar SDIO CMD52/CMD53, power/reset, BMI (stub, main, database em
+  `0x53FE18`, `HI+0x18`), HTC (control + 4 data services), `WMI_READY`/MAC.
+  Primeiro gate que exige hardware (Old 3DS, 3DS XL, New 3DS XL).
+- **W3**: WMI scan/conexão WPA2‑PSK (4‑way, PBKDF2/HMAC‑SHA1/AES unwrap +
+  `WMI_ADD_CIPHER_KEY`) ou aberto + mini pilha IPv4 (DHCP, ARP, UDP).
+- **W4**: integração (core1, boot bring‑up, config `wirelessTransport=ir|wifi`,
+  `wifiSsid=`, `wifiPassword=`, `wifiSecurity=wpa2|open`,
+  `wifiFirmwareType=auto`, opcional `wifiIp=`/`wifiPort=`; linha `wifi.*` no
+  `ir_debug.txt`; IR mantido como fallback). Envelope UDP:
+  `[magic/versão, src_node_id, dst_node_id, RFU1 payload]`, porta fixa
+  (ex.: 47800), broadcast para `0xFFFF`, unicast por mapa `node_id → IP`
+  aprendido dos pacotes recebidos. `rfu_model.c`/`shim/` NÃO mudam.
+- **W5**: validação física `LinkWireless_demo` + 30 min + 3 consoles
+  (host + 2 clientes) + FireRed/Emerald link battle.
+- **W6**: Wi‑Fi como padrão validado, docs/hashes/release.
+- Diretrizes: testes virtuais primeiro e ao máximo; código genérico (sem
+  casuística de jogo/console); commits/push a cada progresso nas branches
+  dedicadas; só chamar o usuário no hardware quando estritamente necessário;
+  avisar somente com a demo testável e 100% validada.
+- Limitações: Wi‑Fi 2,4 GHz b/g/n, WPA2‑PSK/AES ou aberto (sem WPA3/AES‑GCMP
+  enterprise), AP com client isolation desligado; 2DS/New 2DS XL usam o mesmo
+  driver/chip mas precisam de validação física nesses modelos; firmware da
+  NWM é por console. GPL‑3: não copiar código GPL‑2.0‑only (AuroraOS/ath6kl
+  legacy); usar só como referência factual. Libn3ds já tem esqueleto
+  `WIFI_init`/`SDIO_init` (`source/arm11/drivers/wifi/{wifi,sdio}.c`).
+
+---
+
 ## 0. Diretriz atual do usuário (2026-12-28) — prioridade máxima
 
 > "Você vai criar um ambiente virtual de testes até que essa demo funcione, não
@@ -37,8 +82,9 @@ Consequências práticas (seguir sempre):
 4. **Commits a cada progresso** nas branches dedicadas (`wireless-adapter` no
    superprojeto, `oaf-wireless-probe` no `libraries/libn3ds`), com push.
 5. **Objetivo final**: demo 100% funcional no emulador e comunicação wireless
-   real (RFU) no open_agb_firm (transporte de rede pelo canal KEYCNT etc.),
-   validada virtualmente (dois "consoles" no emulador / peer virtual).
+   real (RFU) no open_agb_firm pelo **transporte Wi‑Fi (AP 2,4 GHz)** em todos
+   os modelos de 3DS (ver seção 0.0), validada virtualmente (dois/três
+   "consoles" no emulador e backend UDP real) e depois no hardware.
 6. **Idioma**: português (Brasil), conciso e técnico.
 
 ### Estado imediatamente antes desta diretriz (28/12 05:59)
