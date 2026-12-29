@@ -7,6 +7,8 @@
 #     (serve/search/connect, messageLoop counters, ACKs, no errors)
 #   - test_ir_wireless.py: same demo over the REAL rfu_ir.c transport with a
 #     simulated SC16IS750 + 115200 bps IrDA medium (LBT/jitter/collisions)
+#   - test_udp_wireless.py: same demo over the portable RFU/UDP transport
+#     (rfu_udp.c) over an in-process LAN datagram medium, 2 and 3 consoles
 # Usage: bash tools/emu/run_tests.sh [-k filter] [-v]
 set -e
 cd "$(dirname "$0")"
@@ -16,6 +18,7 @@ python3 test_demo.py "$@"
 python3 test_wireless.py "$@"
 python3 test_linkwireless.py "$@"
 python3 test_ir_wireless.py "$@"
+python3 test_udp_wireless.py "$@"
 python3 test_shim_diag.py "$@"
 python3 test_perf_probe.py "$@"
 python3 test_arm7tdmi_hazards.py "$@"

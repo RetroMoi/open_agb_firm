@@ -52,6 +52,41 @@ Plano aprovado (W0..W6), detalhado na conversa de 29/12:
   legacy); usar só como referência factual. Libn3ds já tem esqueleto
   `WIFI_init`/`SDIO_init` (`source/arm11/drivers/wifi/{wifi,sdio}.c`).
 
+### Progresso W0 (29/12) — transporte plugável + backend UDP virtual
+
+- `include/arm11/rfu_udp.h` + `source/arm11/rfu_udp.c`: camada portátil
+  RFU1‑sobre‑datagrama (envelope 8 B `'O','W',ver=1,len,src16,dst16` LE +
+  payload RFU1 até 104 B; HAL com `init/shutdown/send_unicast/send_broadcast/
+  recv/nowMs`; tabela de peers `node_id → (ip,port)` com TTL 30 s aprendida
+  de todo envelope válido recebido, inclusive broadcasts/overheard; unicast
+  para peer desconhecido/expirado/falha cai para broadcast mantendo o dst no
+  envelope; descarta eco próprio `src==localId`; contadores de TX/RX/erros).
+- `include/arm11/rfu_transport.h` + `source/arm11/rfu_transport.c`: interface
+  `RfuTransportOps {init, shutdown, send, poll}` usada pelo `oaf_link.c`
+  (core1); `oaf_link.c` agora encapsula o IR atual como backend
+  (`g_irTransportOps`), mantendo comportamento idêntico; Wi‑Fi entrará como
+  outro backend sem tocar no `LinkRfu`/`LinkChannel`/shim.
+- Testes host (`tools/wifi/test_rfu_udp.c`, `tools/wifi/run_tests.sh`): gcc
+  `-std=c99 -Wall -Wextra -Werror`; valida encode/decode, wrapper
+  `RfuTransport`, e 3 nós em sockets UDP POSIX reais (127.0.0.10..12:47800):
+  broadcast/loopback, aprendizado de endereço, unicast, fallback para peer
+  desconhecido, descarte de destino alheio, datagramas malformados, validação
+  de envio. Resultado: `all wifi UDP transport host tests passed`.
+- Emulador (`tools/emu/oaf_link_sim.c` + `virtual_link.py` +
+  `tools/emu/test_udp_wireless.py`, incluído no `run_tests.sh`): transporte
+  `transport='udp'` usa o `rfu_udp.c` real sobre um meio datagrama in‑process
+  (LAN simulada: broadcast alcança todos incluindo o emissor; entrega
+  imediata; fila RX 32 por nó; stats `udp_stats()` expostas). Testes
+  `udp_wireless_pair` (demo completa + mensagens + ACKs + 30 frames) e
+  `udp_wireless_three_nodes` (host + 2 clientes, 3 total, mensagens dos dois
+  clientes e broadcast do host): ambos PASS; unicast/broadcast/eco próprio
+  contabilizados, zero erros/frames maus/fila cheia.
+- Firmware release rebuildado: 158.208 bytes, SHA‑256
+  `32B58385209D01A9F2A9CF0F5930E3B28C7C2D1FCBBB3044C4971C39D91F5BB3`;
+  `shim/shim.bin` inalterado (17.312 bytes, `A1A7B5…`), embutido em
+  `0x1FBFC` (corpo idêntico). Suíte completa do emulador rodando após o W0
+  (resultado registrado abaixo/commit).
+
 ---
 
 ## 0. Diretriz atual do usuário (2026-12-28) — prioridade máxima

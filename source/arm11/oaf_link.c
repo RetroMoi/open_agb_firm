@@ -20,6 +20,7 @@
 #include "arm11/oaf_link.h"
 #include "arm11/link_channel.h"
 #include "arm11/rfu_ir.h"
+#include "arm11/rfu_transport.h"
 #include "arm11/drivers/lgy11.h"
 #include "arm11/drivers/performance_monitor.h"
 #include "arm11/drivers/timer.h"
@@ -47,7 +48,8 @@ u16 OAF_linkRfuId(void)
 
 static LinkChannel g_channel; // Only accessed by core 1.
 static LinkRfu g_rfu;         // RFU packet relay (channel commands 0x10/0x11).
-static RfuIr g_ir;            // IR transport (core 1).
+static RfuIr g_ir;            // IR transport backend (core 1).
+static RfuTransport g_transport; // Active RFU transport (IR today; Wi-Fi later).
 static u16 g_inputSelect = 0;
 static volatile u16 g_pressed = 0;
 static volatile bool g_stop = false;
@@ -61,16 +63,52 @@ static bool g_diagEnabled = false;
 bool OAF_linkRfuTransmit(void *const ctx, const u16 from, const u16 to,
                          const void *const data, const unsigned len)
 {
-	(void)ctx; (void)from;
-	return rfuIrSend(&g_ir, to, data, len);
+	(void)ctx;
+	return rfuTransportSend(&g_transport, from, to, data, len);
 }
 
-static void irDeliver(void *const ctx, const uint16_t src, const uint8_t *const data,
-                      const unsigned len)
+static void rfuDeliver(void *const ctx, const uint16_t src, const uint8_t *const data,
+                       const unsigned len)
 {
 	(void)ctx;
 	linkRfuPush(&g_rfu, src, data, len);
 }
+
+// IR backend: wraps the SC16IS750 IrDA transport behind RfuTransportOps.
+static bool irTransportInit(void *const ctx, const uint16_t localId,
+                            const RfuTransportDeliverFn deliver, void *const deliverCtx)
+{
+	(void)ctx;
+	return rfuIrInit(&g_ir, &rfuIrFirmwareHw, NULL, localId, deliver, deliverCtx);
+}
+
+static void irTransportShutdown(void *const ctx)
+{
+	(void)ctx;
+	rfuIrShutdown(&g_ir);
+}
+
+static bool irTransportSend(void *const ctx, const uint16_t from, const uint16_t to,
+                            const void *const data, const unsigned len)
+{
+	(void)ctx;
+	(void)from;
+	return rfuIrSend(&g_ir, to, data, len);
+}
+
+static void irTransportPoll(void *const ctx)
+{
+	(void)ctx;
+	rfuIrPoll(&g_ir);
+}
+
+static const RfuTransportOps g_irTransportOps =
+{
+	.init     = irTransportInit,
+	.shutdown = irTransportShutdown,
+	.send     = irTransportSend,
+	.poll     = irTransportPoll,
+};
 
 
 
@@ -98,7 +136,7 @@ static void linkCore1Main(void)
 	__setPmnc(PM_CCNT_RST | PM_CCNT_NODIV | PM_EN);
 	linkChannelInit(ch, FRAME_TIMEOUT, &g_rfu);
 	linkChannelSetInfoFlags(ch, g_diagEnabled ? LINK_INFO_FLAG_SHIM_DIAG : 0u);
-	(void)rfuIrInit(&g_ir, &rfuIrFirmwareHw, NULL, g_rfu.id, irDeliver, NULL);
+	(void)rfuTransportInit(&g_transport, &g_irTransportOps, NULL, g_rfu.id, rfuDeliver, NULL);
 
 	while(!g_stop)
 	{
@@ -121,14 +159,14 @@ static void linkCore1Main(void)
 		if(!ch->active)
 		{
 			lgy11->pad_val = ~g_pressed;
-			// Start queued IR frames only between link channel frames so
-			// the blocking I2C chunk write never delays a GBA byte.
-			rfuIrPoll(&g_ir);
+			// Service the transport only between link channel frames so a
+			// blocking I2C chunk write / network poll never delays a GBA byte.
+			rfuTransportPoll(&g_transport);
 			TIMER_sleepUs(IDLE_SLEEP_US); // Don't hammer the bus if there is nothing to do.
 		}
 	}
 
-	rfuIrShutdown(&g_ir);
+	rfuTransportShutdown(&g_transport);
 	// Give the keys back.
 	lgy11->pad_val = ~g_pressed;
 	lgy11->pad_sel = g_inputSelect;

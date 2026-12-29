@@ -55,6 +55,12 @@ def _load_lib():
         lib.simIrStats.restype = None
         lib.simIrNowUs.argtypes = []
         lib.simIrNowUs.restype = ctypes.c_uint32
+        lib.simInitUdp.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint16]
+        lib.simInitUdp.restype = None
+        lib.simUdpWorldReset.argtypes = []
+        lib.simUdpWorldReset.restype = None
+        lib.simUdpStats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        lib.simUdpStats.restype = None
         lib.simSetInfoFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint8]
         lib.simSetInfoFlags.restype = None
         lib.simDiagValid.argtypes = [ctypes.c_void_p]
@@ -170,6 +176,22 @@ class VirtualMedium:
         return True
 
 
+class VirtualUdpMedium:
+    """Shared in-process datagram medium for the portable rfu_udp.c transport.
+
+    Models a LAN broadcast domain: broadcast datagrams are queued at every
+    endpoint (including the sender, which discards its own echo), unicast only
+    at the matching address. No packet loss by default."""
+
+    def __init__(self):
+        self.lib = _load_lib()
+        self.lib.simUdpWorldReset()
+        # API compatibility with VirtualMedium.
+        self.tx_unicast = 0
+        self.tx_broadcast = 0
+        self.tx_missed = 0
+
+
 class VirtualLinkNode:
     """ARM11 side of one console's KEYCNT link channel (real C state machine)."""
 
@@ -180,13 +202,18 @@ class VirtualLinkNode:
         self.transport = transport
         self.active = 0
         self.out = 0
-        # SimLink is up to ~5 KB (LinkChannel + LinkRfu + RfuIr + chip); reserve plenty.
+        # SimLink (LinkChannel + LinkRfu + RfuIr + RfuUdp + queues + chip) fits here.
         self._state = ctypes.create_string_buffer(32768)
         if transport == 'ir':
             if not isinstance(medium, VirtualIrMedium):
                 raise ValueError("transport='ir' requires a VirtualIrMedium")
             self._send_cb = None
             self.lib.simInitIr(self._state, timeout, node_id)
+        elif transport == 'udp':
+            if medium is not None and not isinstance(medium, VirtualUdpMedium):
+                raise ValueError("transport='udp' requires a VirtualUdpMedium")
+            self._send_cb = None
+            self.lib.simInitUdp(self._state, timeout, node_id)
         else:
             self._send_cb = SEND_FN(self._send)
             self.lib.simInit(self._state, timeout, node_id, self._send_cb, None)
@@ -253,4 +280,13 @@ class VirtualLinkNode:
         keys = ('tx_frames', 'tx_dropped', 'tx_bytes', 'tx_queue_overflow',
                 'rx_bytes', 'rx_delivered', 'rx_bad_frame', 'rx_bad_crc',
                 'i2c_errors', 'irq_count', 'tx_fifo', 'rx_fifo')
+        return dict(zip(keys, (int(v) for v in out)))
+
+    def udp_stats(self):
+        out = (ctypes.c_uint32 * 16)()
+        self.lib.simUdpStats(self._state, out)
+        keys = ('tx_packets', 'tx_unicast', 'tx_broadcast', 'tx_fallback',
+                'tx_errors', 'tx_bytes', 'rx_packets', 'rx_delivered',
+                'rx_ignored', 'rx_own', 'rx_bad_magic', 'rx_bad_version',
+                'rx_bad_length', 'rx_errors', 'rx_bytes', 'rx_queue_drops')
         return dict(zip(keys, (int(v) for v in out)))

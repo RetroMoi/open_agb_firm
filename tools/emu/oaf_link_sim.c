@@ -18,10 +18,13 @@
 #include "link_proto.h"
 #include "link_rfu.h"
 #include "arm11/rfu_ir.h"
+#include "arm11/rfu_udp.h"
 #include "arm11/link_channel.h"
 
-#define SIM_IR_MAX_LINKS 4u
-#define SIM_IR_BYTE_US   87u // 10 bits @ 115200 bps
+#define SIM_IR_MAX_LINKS  4u
+#define SIM_IR_BYTE_US    87u // 10 bits @ 115200 bps
+#define SIM_UDP_MAX_LINKS 8u
+#define SIM_UDP_RX_QUEUE  32u
 
 typedef struct SimLink SimLink;
 
@@ -38,6 +41,13 @@ typedef struct
 	uint32_t txAccUs;
 } SimIrChip;
 
+typedef struct
+{
+	uint16_t len;
+	RfuUdpAddr src;
+	uint8_t data[RFU_UDP_MAX_DATAGRAM];
+} SimUdpDatagram;
+
 struct SimLink
 {
 	LinkChannel ch;
@@ -45,10 +55,23 @@ struct SimLink
 	RfuIr ir;
 	SimIrChip chip;
 	bool irMode;
+	// Datagram (Wi-Fi/UDP-like) transport mode: portable rfu_udp.c over an
+	// in-process shared medium with the same semantics as a LAN broadcast
+	// domain (packets queue in the destination endpoint until polled).
+	bool udpMode;
+	RfuUdp udp;
+	RfuUdpAddr udpAddr;
+	SimUdpDatagram udpRx[SIM_UDP_RX_QUEUE];
+	unsigned udpRxHead;
+	unsigned udpRxTail;
+	unsigned udpRxCount;
+	uint32_t udpRxQueueDrops;
+	uint32_t udpNowMs;
 };
 
 static SimLink *g_irLinks[SIM_IR_MAX_LINKS];
 static uint32_t g_irTimeUs;
+static SimLink *g_udpLinks[SIM_UDP_MAX_LINKS];
 
 // ---------------------------------------------------------------------------
 // Simulated IR world (time, 115200 bps serialization, medium)
@@ -304,6 +327,122 @@ static void irLinkDeliverCb(void *const ctx, const uint16_t src, const uint8_t *
 }
 
 // ---------------------------------------------------------------------------
+// In-process datagram medium (W0 virtual Wi-Fi/UDP transport)
+// ---------------------------------------------------------------------------
+static void udpQueuePush(SimLink *const dst, const RfuUdpAddr *const src,
+                         const void *const data, const unsigned len)
+{
+	if(dst == NULL || dst->udpRxCount >= SIM_UDP_RX_QUEUE)
+	{
+		if(dst != NULL) dst->udpRxQueueDrops++;
+		return;
+	}
+	SimUdpDatagram *const d = &dst->udpRx[dst->udpRxHead];
+	d->src = *src;
+	d->len = (uint16_t)(len > RFU_UDP_MAX_DATAGRAM ? RFU_UDP_MAX_DATAGRAM : len);
+	memcpy(d->data, data, d->len);
+	dst->udpRxHead = (dst->udpRxHead + 1u) % SIM_UDP_RX_QUEUE;
+	dst->udpRxCount++;
+}
+
+static bool udpIndexEqual(const SimLink *const s, const RfuUdpAddr *const addr)
+{
+	return s->udpAddr.ip == addr->ip && s->udpAddr.port == addr->port;
+}
+
+static bool udpHwInit(void *const ctx, const uint16_t port)
+{
+	SimLink *const s = (SimLink*)ctx;
+	if(port != RFU_UDP_PORT) return false;
+	s->udpRxHead = s->udpRxTail = s->udpRxCount = 0;
+	s->udpRxQueueDrops = 0;
+	return true;
+}
+
+static void udpHwShutdown(void *const ctx)
+{
+	(void)ctx;
+}
+
+static bool udpHwSendUnicast(void *const ctx, const RfuUdpAddr *const dst,
+                             const void *const data, const unsigned len)
+{
+	SimLink *const self = (SimLink*)ctx;
+	for(unsigned i = 0; i < SIM_UDP_MAX_LINKS; i++)
+	{
+		SimLink *const s = g_udpLinks[i];
+		if(s == NULL || s == self) continue;
+		if(!udpIndexEqual(s, dst)) continue;
+		udpQueuePush(s, &self->udpAddr, data, len);
+		return true;
+	}
+	return false;
+}
+
+static bool udpHwSendBroadcast(void *const ctx, const void *const data, const unsigned len)
+{
+	SimLink *const self = (SimLink*)ctx;
+	// A shared LAN broadcast reaches every station, including the sender
+	// (own-echo is discarded by rfuUdpPoll, as on real UDP sockets).
+	udpQueuePush(self, &self->udpAddr, data, len);
+	for(unsigned i = 0; i < SIM_UDP_MAX_LINKS; i++)
+	{
+		SimLink *const s = g_udpLinks[i];
+		if(s == NULL || s == self) continue;
+		udpQueuePush(s, &self->udpAddr, data, len);
+	}
+	return true;
+}
+
+static int udpHwRecv(void *const ctx, RfuUdpAddr *const src, void *const buf, const unsigned cap)
+{
+	SimLink *const s = (SimLink*)ctx;
+	if(s->udpRxCount == 0) return 0;
+	SimUdpDatagram *const d = &s->udpRx[s->udpRxTail];
+	if(src != NULL) *src = d->src;
+	unsigned n = d->len;
+	if(n > cap) n = cap;
+	memcpy(buf, d->data, n);
+	s->udpRxTail = (s->udpRxTail + 1u) % SIM_UDP_RX_QUEUE;
+	s->udpRxCount--;
+	return (int)n;
+}
+
+static uint32_t udpHwNowMs(void *const ctx)
+{
+	return ((SimLink*)ctx)->udpNowMs;
+}
+
+static const RfuUdpHwOps g_udpHwOps =
+{
+	.init           = udpHwInit,
+	.shutdown       = udpHwShutdown,
+	.send_unicast   = udpHwSendUnicast,
+	.send_broadcast = udpHwSendBroadcast,
+	.recv           = udpHwRecv,
+	.nowMs          = udpHwNowMs,
+};
+
+static bool udpLinkSendCb(void *const ctx, const uint16_t from, const uint16_t to,
+                          const void *const data, const unsigned len)
+{
+	SimLink *const s = (SimLink*)ctx;
+	return rfuUdpSend(&s->udp, from, to, data, len);
+}
+
+static void udpLinkDeliverCb(void *const ctx, const uint16_t src, const uint8_t *const data,
+                             const unsigned len)
+{
+	SimLink *const s = (SimLink*)ctx;
+	linkRfuPush(&s->rfu, src, data, len);
+}
+
+void simUdpWorldReset(void)
+{
+	memset(g_udpLinks, 0, sizeof(g_udpLinks));
+}
+
+// ---------------------------------------------------------------------------
 // Public C API used by tools/emu/virtual_link.py
 // ---------------------------------------------------------------------------
 void simIrWorldReset(void)
@@ -317,8 +456,31 @@ void simInit(SimLink *const s, const uint32_t timeout, const uint16_t id,
 {
 	memset(s, 0, sizeof(*s));
 	s->irMode = false;
+	s->udpMode = false;
 	linkRfuInit(&s->rfu, id, send, ctx);
 	linkChannelInit(&s->ch, timeout, &s->rfu);
+}
+
+void simInitUdp(SimLink *const s, const uint32_t timeout, const uint16_t id)
+{
+	memset(s, 0, sizeof(*s));
+	s->irMode = false;
+	s->udpMode = true;
+	unsigned slot = SIM_UDP_MAX_LINKS;
+	for(unsigned i = 0; i < SIM_UDP_MAX_LINKS; i++)
+		if(g_udpLinks[i] == NULL) { slot = i; break; }
+	if(slot == SIM_UDP_MAX_LINKS) return;
+	s->udpAddr.ip = 0x7F000001u + slot; // 127.0.0.1, .2, ...
+	s->udpAddr.port = RFU_UDP_PORT;
+	s->udpNowMs = 0;
+	g_udpLinks[slot] = s;
+	linkRfuInit(&s->rfu, id, udpLinkSendCb, s);
+	linkChannelInit(&s->ch, timeout, &s->rfu);
+	if(!rfuUdpInit(&s->udp, &g_udpHwOps, s, id, udpLinkDeliverCb, s))
+	{
+		g_udpLinks[slot] = NULL;
+		s->udpMode = false;
+	}
 }
 
 void simInitIr(SimLink *const s, const uint32_t timeout, const uint16_t id)
@@ -340,6 +502,8 @@ void simInitIr(SimLink *const s, const uint32_t timeout, const uint16_t id)
 
 int simStep(SimLink *const s, const uint32_t in, const uint32_t now)
 {
+	if(s->udpMode)
+		s->udpNowMs = (uint32_t)(((uint64_t)now * 1000u) / 16777216u);
 	linkChannelStep(&s->ch, (uint16_t)(in & LINK_WIRE_MASK), now);
 	if(s->irMode)
 	{
@@ -347,6 +511,10 @@ int simStep(SimLink *const s, const uint32_t in, const uint32_t now)
 		// monotonically based on the fastest virtual console clock.
 		const uint32_t nowUs = (uint32_t)(((uint64_t)now * 1000000u) / 16777216u);
 		irWorldAdvanceTo(nowUs);
+	}
+	else if(s->udpMode)
+	{
+		rfuUdpPoll(&s->udp);
 	}
 	return s->ch.active ? 1 : 0;
 }
@@ -408,4 +576,28 @@ void simIrStats(SimLink *const s, uint32_t *const out)
 	out[9] = s->ir.irqCount;
 	out[10] = s->chip.txCount; // pending TX FIFO bytes (debug)
 	out[11] = s->chip.rxCount; // pending RX FIFO bytes (debug)
+}
+
+// out[0..15]: txPackets, txUnicast, txBroadcast, txFallback, txErrors, txBytes,
+//             rxPackets, rxDelivered, rxIgnored, rxOwn, rxBadMagic, rxBadVersion,
+//             rxBadLength, rxErrors, rxBytes, udpRxQueueDrops
+void simUdpStats(SimLink *const s, uint32_t *const out)
+{
+	const RfuUdp *const u = &s->udp;
+	out[0] = u->txPackets;
+	out[1] = u->txUnicast;
+	out[2] = u->txBroadcast;
+	out[3] = u->txFallback;
+	out[4] = u->txErrors;
+	out[5] = u->txBytes;
+	out[6] = u->rxPackets;
+	out[7] = u->rxDelivered;
+	out[8] = u->rxIgnored;
+	out[9] = u->rxOwn;
+	out[10] = u->rxBadMagic;
+	out[11] = u->rxBadVersion;
+	out[12] = u->rxBadLength;
+	out[13] = u->rxErrors;
+	out[14] = u->rxBytes;
+	out[15] = s->udpRxQueueDrops;
 }
