@@ -6,16 +6,17 @@ Estado virtual: **suíte verde**; gate físico ainda pendente (ver §5).
 
 ## 1. Build reproduzível e artefatos
 
-- Firmware release de teste (código funcional = `ea50923`; `NO_DEBUG=1`):
+- Firmware release de teste (correção do fast path de IRQ + scanner/boot
+  diagnostics; `NO_DEBUG=1`):
   - `open_agb_firm.firm` — **158.208 bytes**
-  - SHA-256: `FCCE8A40B665B8662D877BC998FCC3471BF9871D9A81DD1F69FC04269F0EC8D5`
+  - SHA-256: `BFE86D11AE6339F90814EEAC15518356DD2A8C5444DE7140871C7F4EBB2D8B58`
   - Build: `make clean && make -j NO_DEBUG=1` (release: `-O2 -flto`, sem
     `-fno-inline`/stack protector). O firmware de teste anterior (debug)
     explicava boa parte da lentidão do boot; ver `docs/contexto_conversa.md`.
-- Blob do shim: `shim/shim.bin` — **15.008 bytes**, SHA-256
-  `F54F16077541B16E322C65ACDCE70CB17543EE88C57FECD41D48FFEA4011A3E3`;
+- Blob do shim: `shim/shim.bin` — **15.076 bytes**, SHA-256
+  `AF880D9D109E99DBDEDD1ECFDF53DC85393FF33022F38AE197DDAD64B4BB261B`;
   embutido no firmware em `0x1FC10` (header `OAFS` v1, handler `0x09F00020`,
-  `blobSize=15008`, corpo idêntico).
+  `blobSize=15076`, corpo idêntico).
 - Backup do firmware oficial/upstream no SD do usuário (referência):
   `open_agb_firm.firm` 112.128 bytes, SHA-256
   `640C00A727413801433EC38E31DF5779E50555DF4AD9E609D52021A83C1EDCF5`.

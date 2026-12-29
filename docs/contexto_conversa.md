@@ -744,16 +744,61 @@ Consequências práticas (seguir sempre):
         backup upstream), matriz virtual dos 4 modos (pendências de hardware
         explícitas), corpus por SHA-256 (sem ROMs no repo), evidência da suíte
         e resultados do `perf_probe` (sem/com shim).
+      - **29/12 — teste físico do firmware release (`FCCE...`) + regressão do R
+        diagnosticada e corrigida no shim IRQ**:
+        - Relato do usuário: boot ficou um pouco mais rápido, mas o wireless
+          **continua travando ao apertar R**; o **L** no outro console
+          funciona. Pedido: comparar com a build em que tudo rodou (`8209913`,
+          28/12 10:06).
+        - Diff `8209913..HEAD` revisto: para o `LinkWireless_demo` o scanner
+          gera exatamente os mesmos 1205 sites (comparado com o scanner de
+          `8209913`); a rede (link7/link_channel/rfu_net) não mudou o
+          comportamento do caminho R; o que mudou desde `48c1b87` foi o
+          **caminho de IRQ comum** do shim (`.Lirq`): antes o frame de IRQ era
+          empilhado em `sp_irq` (IWRAM rápida) e só o C rodava na pilha EWRAM;
+          em `48c1b87`/`869d7f4` passou a empilhar 56 B na **EWRAM lenta** a
+          cada VBlank/Timer IRQ (e `869d7f4` somou mais instruções).
+        - Causa raiz do travamento do R: `LinkWireless::waitVBlanks(60)` faz
+          polling exato de `VCOUNT == 160` (uma scanline = 1232 ciclos) no loop
+          principal; o IRQ de VBlank (e Timer3, ~3–4 por frame) roda o shim
+          antes do dispatcher da BIOS. No hardware, com o frame de IRQ na EWRAM
+          + código C na FCRAM/EWRAM, o handler passava dos 1232 ciclos e o loop
+          principal **perdia o VCOUNT==160 todos os frames**, ficando preso em
+          `waitVBlanks` sem nem chamar `onWait` (tela congela ao apertar R). O
+          host `L` fica num busy loop que não depende de VCOUNT, por isso
+          "funciona". Medição no emulador (ciclos virtuais, 1 ciclo/instr):
+          IRQ de VBlank completo = 153 (shim 83) no shim de 8209913, 155 (shim
+          85) no atual, e **96 (shim 26)** com o fast path (o emulador não
+          modela os waitstates de EWRAM/IWRAM/FCRAM, então a diferença real no
+          hardware é muito maior que 2 ciclos virtuais).
+        - Correção (`shim/source/shim_entry.s`): `.Lirq` ganhou **fast path em
+          assembly** para IRQs comuns: se `SioState.irqMode==0`,
+          `forwardOnTick==0`, `RfuState.comstate` não é WAITEVENT(8)/WAITRESP(9)
+          e `(REG_IF & 0x80)==0`, restaura `{r0,r1}` e salta direto para
+          `0x128` sem empilhar frame nem chamar C. O caminho lento (serial,
+          tick, one-shot, espera) voltou a empilhar `r2-r12,lr` em `sp_irq`
+          (IWRAM, 48 B, seguro: `0x03007F68..9F`, acima de `0x03007F00`; BIOS
+          ainda não empilhou) com `sp_irq` salvo em `r4` e C na pilha EWRAM
+          alinhada; retorno 0/1 igual antes. O frame do **trap SWI** continua
+          no shim stack EWRAM (12 B em `sp_svc`), preservando o fix do
+          `VBlankIntrWait` pós-conexão. `rfu_net.c`: intervalo do diag caiu
+          para 2.097.152 ticks (~0,125 s) porque ticks agora só avançam em
+          traps/IRQs lentas (com `irDebugLog=true`).
+        - Testes: host shim + `link_test` rfu/ir PASS; emulador completo verde
+          (6/6, 5/5, linkwireless_demo 1/1, linkwireless_ir 1/1, shim_diag 1/1
+          `seq=12 traps=18483`, perf_probe 2/2, hazards, irq_trap_lr).
+        - **Novo firmware release**: `open_agb_firm.firm` **158.208 bytes
+          (29/12 11:31:39)**, SHA-256
+          `BFE86D11AE6339F90814EEAC15518356DD2A8C5444DE7140871C7F4EBB2D8B58`;
+          `shim/shim.bin` **15.076 bytes**, SHA-256
+          `AF880D9D109E99DBDEDD1ECFDF53DC85393FF33022F38AE197DDAD64B4BB261B`,
+          embutido em `0x1FC10`.
       - **Próximo teste físico (pedir ao usuário)**: backup do firm atual no SD
-        → copiar este `open_agb_firm.firm`; `config.ini` com
-        `[advanced] wirelessShim=true` e `irDebugLog=true`; (a) Emerald/FireRed
-        com wirelessShim=true: confirmar se inicia e enviar `boot_debug.txt`
-        (fonte do shim, `scanMs`, `count`, `v3/thumbCls`, `mallocFail`); (b)
-        `LinkWireless_demo` nos dois 3DS: host `L` → `Listening...`, cliente
-        `R` → `Searching...`/lista; se travar, esperar ~5 s e copiar
-        `ir_debug.txt` dos dois (contém `frame`, `link.frames`, `shim.v/traps/
-        lr/spsr/imm`, `shim.rfu.comstate`, `shim.net`). Comparar com
-        `irDebugLog=false` (jogar) e `cave_probe` quando possível.
+        → copiar o firmware release acima; testar `LinkWireless_demo` (host `L`
+        / cliente `R`/`START`/`A`) com `irDebugLog=true` e depois `false`;
+        confirmar `messageLoop`; enviar `ir_debug.txt` dos dois se ainda travar
+        e `boot_debug.txt` do FireRed/Emerald; rodar `perf_probe` e `cave_probe`
+        quando possível.
       - **Probe de cave FCRAM (`tools/probe/cave_probe/cave_probe.gba`,
         56.332 bytes, commit `090720f`)**: testa escrita/leitura de 32/16/8
         bits em `0x09F60000`, `0x09F70000`, `0x09F80000`, `0x09FFFF00` e

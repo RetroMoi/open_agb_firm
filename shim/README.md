@@ -32,12 +32,21 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
       `objdump -d shim.elf`) e rejeita `!`+`^` ou LDM/STM^ não seguido de NOP.
       `tools/emu/test_arm7tdmi_hazards.py` repete a checagem e monitora os
       traps executados no emulador.
-  - A entrada de IRQ (`.Lirq`) salva `sp_irq` + `r2-r12, lr` na pilha do shim
-    (56 B no total, com padding para manter `sp` alinhado a 8 B para a chamada
-    AAPCS a `shimIrqC()`) e restaura `sp_irq` exatamente; retorno 0 encaminha
-    para o dispatcher da BIOS (`0x128`), 1 engole o tick. O handler C também
-    entrega IF7 one-shot e mantém o relógio RFU vivo em IRQs normais, mas
-    **não faz rede em IRQ** (ver modelo RFU abaixo).
+  - A entrada de IRQ (`.Lirq`) tem **caminho rápido em assembly** para IRQs
+    comuns (VBlank/Timer/DMA): se `SioState.irqMode == 0`,
+    `forwardOnTick == 0`, `RfuState.comstate` não é WAITEVENT(8)/WAITRESP(9) e
+    `REG_IF & 0x80 == 0` (sem IRQ serial pendente), restaura `{r0,r1}` e salta
+    direto para o dispatcher da BIOS (`0x128`) sem empilhar frame nem chamar
+    C. O caminho lento (serial/tick/espera) empilha `r2-r12, lr` (48 B) em
+    `sp_irq` (IWRAM, rápido, descendo até `0x03007F68`, acima do limite
+    `0x03007F00`), guarda `sp_irq` em `r4`, roda `shimIrqC()` na pilha EWRAM
+    (8 B alinhada) e restaura tudo; retorno 0 encaminha para `0x128`, 1 engole
+    o tick. O motivo do caminho rápido: `waitVBlanks()` do `LinkWireless`
+    amostra `VCOUNT == 160` exato; o handler antigo (C + frame de 56 B na
+    EWRAM lenta a cada IRQ comum) podia passar de uma scanline (1232 ciclos)
+    no hardware e perder o VBlank todos os frames ao apertar R. O handler C
+    também entrega IF7 one-shot e mantém o relógio RFU vivo em IRQs lentas,
+    mas **não faz rede em IRQ** (ver modelo RFU abaixo).
 - **Modelo SIO virtual** (`source/sio_model.c`):
   - Shadow de `SIODATA32` (0x120), `SIOCNT` (0x128), `SIODATA8` (0x12A),
     `RCNT` (0x134); reads/writes word/half/byte.
@@ -82,7 +91,7 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   `LINK_INFO_FLAG_SHIM_DIAG` no byte 5 da resposta `LINK_CMD_INFO` quando
   `irDebugLog=true`. Só nesse modo o shim envia `ShimDiag` (37 u32: último
   trap/LR/SPSR/imm, contadores SIO/RFU/rede/Link7, `comstate`, fila, devids,
-  etc.) a cada ~0,5 s via `rfu_net_diag_tick()`, apenas em contexto de trap.
+  etc.) a cada ~0,125 s de ticks (contexto de trap) via `rfu_net_diag_tick()`.
   O ARM11 guarda o último snapshot em `LinkChannel.diag` e `writeIrDebugLog()`
   o imprime nas linhas `shim.v=`, `shim.rfu` e `shim.net` do `ir_debug.txt`.
   Com `irDebugLog=false` (padrão) o flag é 0 e não há custo/tráfego extra.

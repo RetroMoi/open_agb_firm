@@ -10,9 +10,15 @@
  *   on the dedicated shim stack and emulate the original instruction from the
  *   site table via shimTrapC().
  *
- *   IRQ (slot 0x18 points here): call shimIrqC() with the caller registers
- *   saved on the dedicated shim stack; return 0 = forward to the BIOS IRQ
- *   dispatcher (0x128, IF intact); return 1 = swallow the tick.
+ *   IRQ (slot 0x18 points here): common game IRQs (no serial IF pending, no
+ *   one-shot/tick in flight and RFU model not in WAITEVENT/WAITRESP) take a
+ *   minimal assembly fast path straight to the BIOS IRQ dispatcher (0x128),
+ *   without touching shim C state or stacking a large frame on EWRAM. This
+ *   keeps VBlank/Timer IRQ latency far below one scanline so games that poll
+ *   VCOUNT == 160 (LinkWireless waitVBlanks) never miss VBlank. Otherwise
+ *   call shimIrqC() with the caller registers saved on sp_irq (r2-r12, lr)
+ *   and C on the EWRAM shim stack; return 0 = forward to the BIOS IRQ
+ *   dispatcher (IF intact); return 1 = swallow the tick.
  *
  *   Stacks: GBA BIOS stacks are tiny and adjacent:
  *     sp_sys = 0x03007F00 (grows down), sp_irq = 0x03007FA0 (160 B, grows
@@ -194,17 +200,40 @@ shimSwiTrap:
 @ 1 = engolir o tick.
 @ ---------------------------------------------------------------------------
 .Lirq:
-	mov  r1, sp               @ r1 = old sp_irq (points to saved r0, r1)
-	ldr  sp, .Lshim_stack_top @ switch to dedicated EWRAM shim stack
-	push {r1}                 @ 4 B: save old sp_irq
-	push {r2-r12, lr}         @ 48 B: caller r2..r12, lr
-	sub  sp, sp, #4           @ 56 B total: keep SP 8-byte aligned for AAPCS
+	@ Fast path for common game IRQs (VBlank, Timer, DMA, ...): forward
+	@ straight to the BIOS dispatcher without touching the shim C state when
+	@ there is no serial IF pending, no one-shot/tick in flight and the RFU
+	@ model is not waiting (WAITEVENT=8 / WAITRESP=9). LinkWireless'
+	@ waitVBlanks() samples VCOUNT == 160 exactly; the old path through
+	@ shimIrqC() plus a 56-byte frame on the slow EWRAM bus could take longer
+	@ than scanline 160 (1232 cycles), missing VBlank every frame after R.
+	@ r0/r1 are already saved on sp_irq; they are scratch here.
+	ldr  r0, .Lshim_state
+	ldr  r1, [r0, #36]        @ [vcountValid, irqMode, forwardOnTick, pad]
+	tst  r1, #0x0000FF00      @ irqMode != 0?
+	bne  .Lirq_slow
+	tst  r1, #0x00010000      @ forwardOnTick != 0?
+	bne  .Lirq_slow
+	ldr  r1, [r0, #260]       @ RfuState.comstate (SHIM_RFU_STATE_OFFSET+4)
+	cmp  r1, #8               @ RFU_COMSTATE_WAITEVENT
+	beq  .Lirq_slow
+	cmp  r1, #9               @ RFU_COMSTATE_WAITRESP
+	beq  .Lirq_slow
+	ldr  r0, .Lreg_if
+	ldrh r1, [r0]
+	tst  r1, #0x0080          @ serial IRQ pending?
+	bne  .Lirq_slow
+	pop  {r0, r1}             @ restore caller r0, r1; sp_irq = entry value
+	ldr  pc, .Lbios_irq
+
+.Lirq_slow:
+	push {r2-r12, lr}         @ 48 B on sp_irq (IWRAM, fast): caller regs
+	mov  r4, sp               @ old sp_irq frame (r4 is callee-saved by C)
+	ldr  sp, .Lshim_stack_top @ C runs on the dedicated EWRAM shim stack
 	bl   shimIrqC
-	add  sp, sp, #4
+	mov  sp, r4
 	cmp  r0, #0
 	pop  {r2-r12, lr}         @ restore caller r2..r12, lr (flags preserved)
-	pop  {r1}                 @ r1 = old sp_irq
-	mov  sp, r1               @ back to the scratch pair on sp_irq
 	pop  {r0, r1}             @ restore caller r0, r1; sp_irq = entry value
 	beq  .Lirq_forward
 	subs pc, lr, #4           @ retorno de IRQ (SPSR_irq -> CPSR)
@@ -218,3 +247,7 @@ shimSwiTrap:
 	.word 0x00000128
 .Lshim_stack_top:
 	.word 0x02040000          @ SHIM_STACK_TOP (must match shim_config.h)
+.Lshim_state:
+	.word 0x0203E000          @ SHIM_STATE_BASE (SioState + RfuState)
+.Lreg_if:
+	.word 0x04000202          @ REG_IF (u16)

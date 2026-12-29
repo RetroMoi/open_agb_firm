@@ -39,7 +39,9 @@
 // period without SIO accesses still sees every queued broadcast.
 #define RFU_NET_MAX_PER_CMD     16u
 // Diagnostic snapshot cadence when enabled by the ARM11 via LINK_CMD_INFO.
-#define RFU_NET_DIAG_INTERVAL   8388608u // 0.5 s at 16.78 MHz
+// Ticks advance in traps (and slow IRQs only while WAITEVENT/WAITRESP), so
+// keep the cadence short enough to get snapshots during trap-heavy code.
+#define RFU_NET_DIAG_INTERVAL   2097152u // 0.125 s at 16.78 MHz
 
 typedef struct
 {
