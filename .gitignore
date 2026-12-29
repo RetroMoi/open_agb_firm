@@ -32,6 +32,7 @@
 /tools/sio_trap/test_cond_load_blob.bin
 /tools/emu/__pycache__/
 /tools/emu/liboaf_link.so
+/tools/wifi/__pycache__/
 /tools/link_test/rfu_link_test
 /tools/link_test/ir_link_test
 /tools/wifi/test_rfu_udp
