@@ -10,14 +10,19 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   - `imm >= 0x80`: site de trap; monta o frame na pilha dedicada do shim
     (EWRAM) e chama `shimTrapC(frame, spsr)` (que extrai a classe/original da
     tabela). Layout do frame: `[0..12]=r0..r12`, `[13]=LR do chamador (banco
-    user/system, via STM^/LDM^)`, `[14]=endereço de retorno do SWI (LR_svc)`.
-    Lê `LR` do chamador com `stmdb sp, {lr}^` (sem writeback) + `sub sp, sp,
-    #4`, restaura `r0..r12` + `LR` (user) com `ldmia sp, {r0-r12, lr}^` e
-    retorna por `LR_svc` (`movs pc, lr`). Um `nop` segue cada LDM/STM com S=1
-    (restrições do ARM7TDMI, ver abaixo). Isso permite instruções ARM trapadas
-    que usam `r14`/LR como operando de dados (ex.: `ldr lr, [r4]` com
-    `r4=base SIO`, presente em Pokémon FireRed/Emerald) sem escrever fora do
-    frame nem confundir LR do chamador com o endereço de retorno.
+    do modo chamador)`, `[14]=endereço de retorno do SWI (LR_svc)`. O modo do
+    chamador vem do `SPSR_svc`: para SYSTEM/USER lê/restaura o `LR` user com
+    `stmdb sp, {lr}^` (sem writeback) + `sub sp, sp, #4` e `ldmia sp,
+    {r0-r12, lr}^`; para chamador em **modo IRQ** (ISR do jogo executando SIO
+    trapado) troca brevemente para o modo IRQ (CPSR.I já está 1) para
+    salvar/restaurar `LR_irq` (`r0-r12` são compartilhados entre SVC e IRQ no
+    ARM7TDMI), sem tocar em `LR_usr` nem `LR_svc`. Retorna por `LR_svc`
+    (`movs pc, lr`). Um `nop` segue cada LDM/STM com S=1 (restrições do
+    ARM7TDMI, ver abaixo). Isso permite instruções ARM trapadas que usam
+    `r14`/LR como operando de dados (ex.: `ldr lr, [r4]` com `r4=base SIO`,
+    presente em Pokémon FireRed/Emerald) sem escrever fora do frame nem
+    confundir LR do chamador com o endereço de retorno, inclusive dentro de
+    ISRs em modo IRQ.
     - **ARM7TDMI e S-bit (LDM/STM com `^`)**: o datasheet (DDI 0029E §4.11.4)
       proíbe writeback (`!`) junto com `^` ("Base write-back should not be
       used") e exige um dummy (ex.: `mov r0, r0`) no ciclo seguinte a um LDM
@@ -27,10 +32,11 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
       `objdump -d shim.elf`) e rejeita `!`+`^` ou LDM/STM^ não seguido de NOP.
       `tools/emu/test_arm7tdmi_hazards.py` repete a checagem e monitora os
       traps executados no emulador.
-  - A entrada de IRQ (`.Lirq`) salva `r2-r12, lr` na pilha do shim e chama
-    `shimIrqC()`; retorno 0 encaminha para o dispatcher da BIOS (`0x128`), 1
-    engole o tick. O handler C também entrega IF7 one-shot e mantém o
-    relógio/rede RFU vivos em IRQs normais.
+  - A entrada de IRQ (`.Lirq`) salva `sp_irq` + `r2-r12, lr` na pilha do shim
+    (56 B no total, com padding para manter `sp` alinhado a 8 B para a chamada
+    AAPCS a `shimIrqC()`) e restaura `sp_irq` exatamente; retorno 0 encaminha
+    para o dispatcher da BIOS (`0x128`), 1 engole o tick. O handler C também
+    entrega IF7 one-shot e mantém o relógio/rede RFU vivos em IRQs normais.
 - **Modelo SIO virtual** (`source/sio_model.c`):
   - Shadow de `SIODATA32` (0x120), `SIOCNT` (0x128), `SIODATA8` (0x12A),
     `RCNT` (0x134); reads/writes word/half/byte.

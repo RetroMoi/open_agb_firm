@@ -112,6 +112,13 @@ bash tools/emu/run_tests.sh            # todos os cenários (~60 s no WSL)
 bash tools/emu/run_tests.sh -k async   # filtra por nome
 ```
 
+Regressão de trap em modo IRQ (`test_irq_trap_lr.py`): monta com devkitARM um
+ROM ARM mínimo (`irq_trap_lr_rom.s`) cujo ISR em modo IRQ executa traps SIO
+com `r14`/LR como operando (`ldr lr, [SIODATA32]`, `str lr, [SIODATA32]`). Com
+o `shim_entry.s` anterior ao fix de banco de LR, o teste falha (`ldr lr` lê o
+endereço de retorno da BIOS em vez do valor do SIO e corrompe `LR_usr`); com o
+shim atual passa (`LR_irq` é lido/escrito e `LR_usr` permanece `0xCAFEBABE`).
+
 Validação de regressão do fix de pilha: com o shim de `72bac6e` (sem pilha
 dedicada) o cenário `async_025_no_data` falha no emulador com
 `UC_ERR_INSN_INVALID` em modo IRQ (retorno do ISR corrompido); com o shim

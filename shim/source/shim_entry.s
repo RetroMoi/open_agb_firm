@@ -39,12 +39,15 @@
  *       code also runs;
  *     - sp_svc and sp_irq are restored to their exact entry values before
  *       returning or forwarding to the BIOS.
- *   Trap frame: frame[0..12] = r0..r12, frame[13] = caller LR (user bank, as
- *   seen by SYSTEM/USER-mode code). LR_svc (the SWI return address) is kept
- *   separately in the shim frame because trapped ARM instructions can use r14
- *   as a data register (e.g. `ldr lr, [r4]` with r4 = SIO base, as in some
- *   commercial games): STM^/LDM^ access the user-bank LR from SVC mode, and
- *   the return goes through LR_svc via `movs pc, lr`.
+ *   Trap frame: frame[0..12] = r0..r12, frame[13] = caller LR (from the
+ *   caller's mode bank). LR_svc (the SWI return address) is kept separately
+ *   in the shim frame because trapped ARM instructions can use r14 as a data
+ *   register (e.g. `ldr lr, [r4]` with r4 = SIO base, as in some commercial
+ *   games). For SYSTEM/USER callers STM^/LDM^ access the user-bank LR from
+ *   SVC mode; for IRQ-mode callers (trapped SIO access inside a game IRQ
+ *   handler) the trap briefly switches to IRQ mode to save/restore LR_irq,
+ *   leaving LR_usr and LR_svc untouched. The return goes through LR_svc via
+ *   `movs pc, lr`.
  *   Only one shim frame can be active at a time: SWI entry runs in SVC mode
  *   and IRQ entry in IRQ mode, both with IRQs masked (CPSR.I=1) until the
  *   handler returns, and the shim C code never calls SWI.
@@ -99,13 +102,33 @@ shimSwiTrap:
 @ sp_svc (and any BIOS SWI frame above it) untouched.
 .Ltrap:
 	@ sp_svc = X-8, pointing at the saved caller r0, r1; r0, r1 are scratch.
-	@ Read the caller LR from the user bank with STM^ *without* writeback
+	@ Save the caller LR (from its own mode bank) at [X-12].
+	mrs  r0, spsr
+	and  r0, r0, #0x1F
+	cmp  r0, #0x12
+	beq  .Ltrap_lr_irq
+	@ SYSTEM/USER caller: read the user-bank LR with STM^ *without* writeback
 	@ (ARM7TDMI forbids base writeback with S=1; it would be unpredictable).
 	@ STMDB without writeback stores at sp-4 = X-12; then update sp_svc.
 	@ NOP after the banked transfer: never read/write a banked register (sp!)
 	@ in the cycle immediately after an S-bit LDM/STM on ARM7TDMI.
 	stmdb sp, {lr}^           @ [X-12] = caller LR (user bank); sp untouched
 	nop
+	b    .Ltrap_lr_saved
+.Ltrap_lr_irq:
+	@ IRQ caller: LR_irq is only visible in IRQ mode. CPSR.I is already 1
+	@ (SWI exception), so switch briefly without risking nested IRQs.
+	mov  r1, sp               @ r1 = SVC stack slot (shared r1)
+	mrs  r0, cpsr
+	bic  r0, r0, #0x1F
+	orr  r0, r0, #0x12
+	msr  cpsr_c, r0           @ -> IRQ mode
+	str  lr, [r1, #-4]        @ [X-12] = LR_irq (LR_svc untouched)
+	mrs  r0, cpsr
+	bic  r0, r0, #0x1F
+	orr  r0, r0, #0x13
+	msr  cpsr_c, r0           @ -> SVC mode
+.Ltrap_lr_saved:
 	sub  sp, sp, #4           @ sp_svc = X-12
 	mov  r0, sp               @ r0 = X-12 (SVC scratch base)
 	mov  r1, lr               @ r1 = LR_svc = SWI return address
@@ -134,13 +157,34 @@ shimSwiTrap:
 	mov  r0, sp               @ arg0 = &frame (frame[0..12]=r0..r12, [13]=LR)
 	mrs  r1, spsr             @ arg1 = caller CPSR
 	bl   shimTrapC            @ C extracts the site index from LR/SPSR
-	@ Restore caller r0..r12 and LR (user bank) in one LDM^; then return
-	@ through LR_svc, restoring sp_svc to its entry value.
-	ldmia sp, {r0-r12, lr}^   @ caller r0..r12 + LR_usr; sp (F) unchanged
+	@ Restore caller r0..r12 and its LR bank, then return through LR_svc,
+	@ restoring sp_svc to its entry value.
+	mrs  r2, spsr
+	and  r2, r2, #0x1F
+	cmp  r2, #0x12
+	beq  .Ltrap_ret_irq
+	ldmia sp, {r0-r12, lr}^   @ caller r0..r12 + LR_usr; sp unchanged
 	nop                       @ ARM7TDMI: banked-register read hazard after LDM^
+	b    .Ltrap_ret_done
+.Ltrap_ret_irq:
+	@ r0-r12 are shared between SVC and IRQ modes on ARM7TDMI; only LR_irq
+	@ must be restored in IRQ mode.
+	mov  r1, sp
+	add  r1, r1, #52          @ r1 = &frame[13] (caller LR)
+	mrs  r2, cpsr
+	bic  r2, r2, #0x1F
+	orr  r2, r2, #0x12
+	msr  cpsr_c, r2           @ -> IRQ mode
+	ldr  lr, [r1]             @ LR_irq = frame[13]
+	mrs  r2, cpsr
+	bic  r2, r2, #0x1F
+	orr  r2, r2, #0x13
+	msr  cpsr_c, r2           @ -> SVC mode
+	ldmia sp, {r0-r12}        @ caller r0..r12 (r8-r12 shared with IRQ)
+.Ltrap_ret_done:
 	add  sp, sp, #56          @ SVC sp -> &return address on shim stack
 	ldr  lr, [sp], #4         @ LR_svc = SWI return address; sp += 4
-	ldr  sp, [sp]             @ sp_svc = entry sp_svc (X = F-? saved)
+	ldr  sp, [sp]             @ sp_svc = entry sp_svc
 	movs pc, lr               @ return restoring caller CPSR/flags
 
 @ ---------------------------------------------------------------------------
@@ -152,9 +196,11 @@ shimSwiTrap:
 .Lirq:
 	mov  r1, sp               @ r1 = old sp_irq (points to saved r0, r1)
 	ldr  sp, .Lshim_stack_top @ switch to dedicated EWRAM shim stack
-	push {r1}                 @ save old sp_irq
+	push {r1}                 @ 4 B: save old sp_irq
 	push {r2-r12, lr}         @ 48 B: caller r2..r12, lr
+	sub  sp, sp, #4           @ 56 B total: keep SP 8-byte aligned for AAPCS
 	bl   shimIrqC
+	add  sp, sp, #4
 	cmp  r0, #0
 	pop  {r2-r12, lr}         @ restore caller r2..r12, lr (flags preserved)
 	pop  {r1}                 @ r1 = old sp_irq

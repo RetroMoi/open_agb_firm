@@ -666,6 +666,31 @@ Consequências práticas (seguir sempre):
     `5/5`, `1/1`, IR `1/1`, hazards ARM7TDMI) + host shim + `link_test`
     rfu/ir passando. Correção sugerida para o boot lento (tela preta) do
     Emerald no hardware, a confirmar com o firmware de diagnóstico.
+  - **Fix de trap em modo IRQ (`LR_irq`) + alinhamento de `.Lirq` (29/12,
+    ainda não em firmware)**: o `.Ltrap` usava `stmdb sp, {lr}^`/`ldmia sp,
+    {r0-r12, lr}^`, que acessam o banco **user** de LR mesmo quando o SWI vem
+    de um ISR em **modo IRQ** (SPSR_svc = 0x12). Um trap com `r14` como
+    operando (`ldr lr, [SIO]` / `str lr, [SIO]`) corrompia `LR_usr` e lia o
+    endereço de retorno da BIOS em vez de `LR_irq`. Agora `.Ltrap` lê o modo
+    em `SPSR_svc`: para IRQ troca brevemente via `msr cpsr_c` (CPSR.I já é 1)
+    para o modo IRQ, salva/restaura `LR_irq` em `[X-12]`/frame[13] e restaura
+    `r0-r12` com `ldmia sp, {r0-r12}` (r8-r12 são compartilhados entre SVC e
+    IRQ no ARM7TDMI); para SYSTEM/USER segue com `STM^`/`LDM^` + NOP. O
+    `.Lirq` agora reserva 56 B (4+48+4 de padding) para manter `sp` alinhado a
+    8 B na chamada AAPCS a `shimIrqC()`; `add sp, sp, #4` antes do `cmp` não
+    altera flags. Guardas: `check_blob.py` PASS; teste novo
+    `tools/emu/test_irq_trap_lr.py` + `irq_trap_lr_rom.s` (ROM ARM mínimo com
+    ISR em modo IRQ executando 4 traps SIO com `r14`; `LR_usr=0xCAFEBABE`
+    intacto, `LR_irq` lido/escrito) — falha no `shim_entry.s` antigo
+    (`ldr lr` lê `0x138`, o LR da BIOS) e passa no novo
+    (`entry_lr=0x138 traps=12 irqs=3`). `shim/shim.bin` **14.300 bytes**,
+    SHA-256 `5EAA25A131A6856E13D0E934F8BF69444C6FF0C7A9A6A2E56969F71ED80B8C46`,
+    handler `0x09F00020`. Medição `-fstack-usage`: pior cadeia C ~430 B
+    (folga nos 2 KiB da pilha do shim). Análise estática: `LinkWireless_demo`
+    (1205 sites) e `LinkRawWireless_demo` (291) têm **0 sites com `rd`/base =
+    r14** — o fix é real para jogos comerciais (FireRed/Emerald têm o site
+    `E594E000`), mas não explica o freeze do R na demo. Refs literais ao topo
+    da EWRAM nos ROMs das demos: 0 hits.
 - **Plano técnico anterior (histórico, já concluído)**: (a) corrigir a pilha:
   pilha dedicada do shim em EWRAM (`f429378`); (b) construir ambiente virtual
   de testes `tools/emu/` (Unicorn 2.1.4 + Capstone 5; `101b1df`, depois rede
