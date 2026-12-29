@@ -65,6 +65,9 @@ Executada em WSL Ubuntu (tempos de parede podem variar com a carga do host):
 
 - `shim/test/run_host_test.sh`: `all shim host tests passed`
 - `tools/link_test`: `all rfu link host tests passed`, `all IR RFU transport host tests passed`
+- `tools/wifi/run_tests.sh`: 8 blocos PASS (extrator NWM, RFU/UDP, boot
+  AR6014/HTC virtual, crypto, IPv4 DHCP/ARP/UDP, cola Wi-Fi↔RFU/UDP, WPA2
+  4 vias, estação AR6014+AP virtual com scan/connect/chaves/DHCP/UDP).
 - `tools/sio_trap/run_scan_all.sh` (test_pending + compare_scan nas demos/probes):
   `missing=0` em todas; C superset do Python
 - `tools/emu/run_tests.sh` (`EXIT=0`):
@@ -72,6 +75,10 @@ Executada em WSL Ubuntu (tempos de parede podem variar com a carga do host):
   - `test_wireless.py` 5/5
   - `test_linkwireless.py` 1/1 (host sent=71/recv=157, cliente 157/71, `dropped=0`, `send_err=0`)
   - `test_ir_wireless.py` 1/1 (host 59 TX/121 RX, cliente 125/55, `dropped=0`, `send_err=0`, `i2c_errors=0`)
+  - `test_udp_wireless.py` 2/2 (pair + 3 nós, transporte RFU/UDP)
+  - `test_wifi_wireless.py` 2/2 (W4: `RfuTransport` + `wifi_rfu.c` +
+    `rfu_udp.c` + `WifiStation` simulada/LAN virtual; pair 20,35 s, 3 nós
+    37,22 s; `queue_drops=0`, `tx_errors=0`, `rx_bad=0`)
   - `test_shim_diag.py` 1/1 (`seq=5 traps=15261 lr=03000230 spsr=6000001F imm=80 rfu.com=2 net.sent=66 recv=145`)
   - `test_perf_probe.py` 2/2:
     - sem shim: `vb=60 t3=1023 frameTicks=16379 cpuIters=46608 dmaTicks=0 inputChanges=4 sioTicks=6`

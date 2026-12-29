@@ -280,17 +280,33 @@ Plano aprovado (W0..W6), detalhado na conversa de 29/12:
     `main_type4.bin` (obrigatório) e só carrega `main_type1/5.bin` se pedido
     (`wifiFirmwareType=1|5`), reduzindo o pico de heap no boot (~42 KB em vez
     de ~127 KB com os 3 mains).
+- **Ambiente virtual W4 (transporte Wi-Fi de ponta a ponta no emulador)**:
+  `tools/emu/oaf_link_sim.c` ganhou o modo `transport='wifi'`: `SimLink`
+  passa a carregar `WifiStation`/`WifiRfu`/`RfuTransport` reais; o backend é
+  `rfu_transport.c` + `wifi_rfu.c` + `rfu_udp.c` (código ARM11 real) sobre
+  uma `WifiStation` stub que roteia datagramas numa LAN virtual em processo
+  (IPs 127.0.0.1..8, porta 47800; broadcast alcança todos inclusive o emissor;
+  unicast por IP; `simInitWifi`/`simWifiStats`/`VirtualWifiMedium`/
+  `VirtualLinkNode(transport='wifi')`/`wifi_stats()`). Novo
+  `tools/emu/test_wifi_wireless.py` (no `tools/emu/run_tests.sh`) roda a demo
+  `LinkWireless_demo` real com 2 e 3 consoles sobre esse caminho:
+  `wifi_wireless_pair` PASS (20,35 s; host tx 70/unicast 67/broadcast 3/
+  rx_own 3, cliente 157/157; `polls` 25404/24247, `sta_tx` 70/157) e
+  `wifi_wireless_three_nodes` PASS (37,22 s; host 243/238/5, clientes 382/382
+  e 175/175; `queue_drops=0`, `tx_errors=0`, `rx_bad=0` em todos). Contadores
+  idênticos aos do teste UDP (mesma pilha `rfu_udp.c`), validando a cola
+  `wifi_rfu.c` + `RfuTransport` com a demo/shim reais.
 - **Estado dos testes**: `tools/wifi/run_tests.sh` verde (8 blocos: extrator,
   rfu_udp, ar6014_boot [agora pelo caminho lento CMD52], crypto, wifi_net
   [DHCP broadcast+unicast], wifi_rfu, wpa [replay M3/M4 + TKIP], station
   [aberto+WPA2 com M3 replay 2 e UDP pós-ready]); suíte completa do emulador
-  verde **`EXIT=0`**: test_demo 6/6, test_wireless 5/5, linkwireless 2/2,
-  linkwireless_ir 1/1, udp_wireless_pair/3nodes 2/2, shim_diag 1/1,
-  perf_probe 2/2, hazards, irq_trap_lr (log em
-  `C:\Users\santa\AppData\Local\Temp\opencode\emu_suite_w4.log`).
-  Firmware release `NO_DEBUG=1` compila sem warnings — **195.072 bytes**,
-  SHA-256 `FD8D4720A087C3200CE320AC2A205BCAC1F059150D5EBD874742C17F2EA120E0`,
-  shim `A1A7B5…` embutido em `0x28000` (corpo idêntico).
+  verde **`EXIT=0`** na rodada W4 anterior (log
+  `C:\Users\santa\AppData\Local\Temp\opencode\emu_suite_w4.log`), reexecutada
+  com o novo `test_wifi_wireless.py` (log
+  `...\emu_suite_w4b.log`). Firmware release `NO_DEBUG=1` compila sem
+  warnings — **195.072 bytes**, SHA-256
+  `FD8D4720A087C3200CE320AC2A205BCAC1F059150D5EBD874742C17F2EA120E0`, shim
+  `A1A7B5…` embutido em `0x28000` (corpo idêntico).
 - **Gate físico W4/W5 ainda pendente** (precisa do usuário): copiar
   `open_agb_firm.firm` + blobs NWM (`sdmc:/3ds/open_agb_firm/wifi/`) +
   `config.ini` com `wirelessTransport=wifi`/`wifiSsid`/`wifiPassword`, rodar

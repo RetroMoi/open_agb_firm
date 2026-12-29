@@ -36,7 +36,11 @@ bash tools/wifi/run_tests.sh
 
 O ambiente virtual completo (GBA emulado + shim ARM7 + canal KEYCNT) roda com
 `tools/emu/run_tests.sh`, incluindo `test_udp_wireless.py` (demo
-`LinkWireless_demo` sobre o transporte UDP, 2 e 3 consoles).
+`LinkWireless_demo` sobre o transporte UDP, 2 e 3 consoles) e
+`test_wifi_wireless.py` (mesma demo sobre o caminho Wi-Fi real do ARM11:
+`RfuTransport` + `wifi_rfu.c` + `rfu_udp.c`, com `WifiStation` simulada sobre
+uma LAN virtual; 2 e 3 consoles). O driver AR6014/estação em si é validado
+pelos testes de host acima; a validação física ainda depende do hardware.
 
 ## Usar Wi-Fi no `open_agb_firm` (W4)
 

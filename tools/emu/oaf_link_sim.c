@@ -19,12 +19,15 @@
 #include "link_rfu.h"
 #include "arm11/rfu_ir.h"
 #include "arm11/rfu_udp.h"
+#include "arm11/rfu_transport.h"
+#include "arm11/wifi_rfu.h"
 #include "arm11/link_channel.h"
 
 #define SIM_IR_MAX_LINKS  4u
 #define SIM_IR_BYTE_US    87u // 10 bits @ 115200 bps
 #define SIM_UDP_MAX_LINKS 8u
 #define SIM_UDP_RX_QUEUE  32u
+#define SIM_WIFI_MAX_LINKS 8u
 
 typedef struct SimLink SimLink;
 
@@ -67,11 +70,19 @@ struct SimLink
 	unsigned udpRxCount;
 	uint32_t udpRxQueueDrops;
 	uint32_t udpNowMs;
+	// W4 Wi-Fi transport mode: real RfuTransport + wifi_rfu.c + rfu_udp.c
+	// over a stub WifiStation backed by the same in-process virtual LAN.
+	bool wifiMode;
+	WifiStation wifiStation;
+	WifiRfu wifi;
+	RfuTransport wifiTransport;
+	uint32_t wifiStubTx;
 };
 
 static SimLink *g_irLinks[SIM_IR_MAX_LINKS];
 static uint32_t g_irTimeUs;
 static SimLink *g_udpLinks[SIM_UDP_MAX_LINKS];
+static SimLink *g_wifiLinks[SIM_WIFI_MAX_LINKS];
 
 // ---------------------------------------------------------------------------
 // Simulated IR world (time, 115200 bps serialization, medium)
@@ -443,6 +454,181 @@ void simUdpWorldReset(void)
 }
 
 // ---------------------------------------------------------------------------
+// W4 Wi-Fi transport mode: stub WifiStation over the same virtual LAN
+// (IPs 127.0.0.1..8), real RfuTransport/wifi_rfu.c/rfu_udp.c below.
+// ---------------------------------------------------------------------------
+static SimLink *wifiSelf(const WifiStation *const st)
+{
+	for(unsigned i = 0; i < SIM_WIFI_MAX_LINKS; i++)
+		if(g_wifiLinks[i] != NULL && &g_wifiLinks[i]->wifiStation == st)
+			return g_wifiLinks[i];
+	return NULL;
+}
+
+static void wifiDeliver(SimLink *const dst, const uint32_t srcIp, const uint8_t *const data,
+                        const uint32_t len)
+{
+	WifiStation *const st = &dst->wifiStation;
+	if(st->udpRx != NULL) st->udpRx(st->udpRxCtx, srcIp, RFU_UDP_PORT, data, len);
+}
+
+int wifiStationService(WifiStation *const s, const uint32_t nowMs)
+{
+	(void)s;
+	(void)nowMs;
+	return 0;
+}
+
+bool wifiStationUdpSend(WifiStation *const s, const uint32_t dstIp, const uint16_t dstPort,
+                        const void *const data, const uint32_t len, const uint32_t nowMs)
+{
+	(void)dstPort;
+	(void)nowMs;
+	SimLink *const self = wifiSelf(s);
+	if(self == NULL || data == NULL) return false;
+	for(unsigned i = 0; i < SIM_WIFI_MAX_LINKS; i++)
+	{
+		SimLink *const dst = g_wifiLinks[i];
+		if(dst == NULL || dst == self || dst->udpAddr.ip != dstIp) continue;
+		self->wifiStubTx++;
+		wifiDeliver(dst, self->udpAddr.ip, (const uint8_t*)data, len);
+		return true;
+	}
+	return false;
+}
+
+bool wifiStationUdpBroadcast(WifiStation *const s, const uint16_t dstPort, const void *const data,
+                             const uint32_t len)
+{
+	(void)dstPort;
+	SimLink *const self = wifiSelf(s);
+	if(self == NULL || data == NULL) return false;
+	self->wifiStubTx++;
+	for(unsigned i = 0; i < SIM_WIFI_MAX_LINKS; i++)
+	{
+		// Broadcast reaches every station including the sender (own echo is
+		// discarded by rfuUdpPoll, as on a real LAN).
+		if(g_wifiLinks[i] != NULL)
+			wifiDeliver(g_wifiLinks[i], self->udpAddr.ip, (const uint8_t*)data, len);
+	}
+	return true;
+}
+
+bool wifiStationReady(const WifiStation *const s)
+{
+	return s != NULL && s->stage == WIFI_STAGE_READY;
+}
+
+uint32_t wifiStationIp(const WifiStation *const s)
+{
+	return s != NULL ? s->net.ip : 0u;
+}
+
+static uint32_t wifiSimNowMs(void *const ctx)
+{
+	return ((SimLink*)ctx)->udpNowMs;
+}
+
+static bool wifiTransportInit(void *const ctx, const uint16_t localId,
+                              const RfuTransportDeliverFn deliver, void *const deliverCtx)
+{
+	SimLink *const s = (SimLink*)ctx;
+	return wifiRfuInit(&s->wifi, &s->wifiStation, RFU_UDP_PORT, wifiSimNowMs, s,
+	                   localId, deliver, deliverCtx);
+}
+
+static void wifiTransportShutdown(void *const ctx)
+{
+	wifiRfuShutdown(&((SimLink*)ctx)->wifi);
+}
+
+static bool wifiTransportSend(void *const ctx, const uint16_t from, const uint16_t to,
+                              const void *const data, const unsigned len)
+{
+	return wifiRfuSend(&((SimLink*)ctx)->wifi, from, to, data, len);
+}
+
+static void wifiTransportPoll(void *const ctx)
+{
+	wifiRfuPoll(&((SimLink*)ctx)->wifi);
+}
+
+static const RfuTransportOps g_wifiTransportOps =
+{
+	.init     = wifiTransportInit,
+	.shutdown = wifiTransportShutdown,
+	.send     = wifiTransportSend,
+	.poll     = wifiTransportPoll,
+};
+
+static bool wifiLinkSendCb(void *const ctx, const uint16_t from, const uint16_t to,
+                           const void *const data, const unsigned len)
+{
+	SimLink *const s = (SimLink*)ctx;
+	return rfuTransportSend(&s->wifiTransport, from, to, data, len);
+}
+
+static void wifiLinkDeliverCb(void *const ctx, const uint16_t src, const uint8_t *const data,
+                              const unsigned len)
+{
+	SimLink *const s = (SimLink*)ctx;
+	linkRfuPush(&s->rfu, src, data, len);
+}
+
+void simWifiWorldReset(void)
+{
+	memset(g_wifiLinks, 0, sizeof(g_wifiLinks));
+}
+
+void simInitWifi(SimLink *const s, const uint32_t timeout, const uint16_t id)
+{
+	memset(s, 0, sizeof(*s));
+	s->wifiMode = true;
+	unsigned slot = SIM_WIFI_MAX_LINKS;
+	for(unsigned i = 0; i < SIM_WIFI_MAX_LINKS; i++)
+		if(g_wifiLinks[i] == NULL) { slot = i; break; }
+	if(slot == SIM_WIFI_MAX_LINKS) return;
+	s->udpAddr.ip = 0x7F000001u + slot; // 127.0.0.1, .2, ...
+	s->udpAddr.port = RFU_UDP_PORT;
+	s->udpNowMs = 0;
+	s->wifiStation.stage = WIFI_STAGE_READY;
+	s->wifiStation.net.ip = s->udpAddr.ip;
+	g_wifiLinks[slot] = s;
+	linkRfuInit(&s->rfu, id, wifiLinkSendCb, s);
+	linkChannelInit(&s->ch, timeout, &s->rfu);
+	if(!rfuTransportInit(&s->wifiTransport, &g_wifiTransportOps, s, id,
+	                     wifiLinkDeliverCb, s))
+	{
+		g_wifiLinks[slot] = NULL;
+		s->wifiMode = false;
+	}
+}
+
+// out[0..15]: RfuUdp txPackets, txUnicast, txBroadcast, txFallback, txErrors,
+//             txBytes, rxPackets, rxDelivered, rxIgnored, rxOwn, rxBad(sum),
+//             rxErrors, rxBytes, wifiRfu.rxDropped, wifiRfu.polls, stub tx
+void simWifiStats(SimLink *const s, uint32_t *const out)
+{
+	const RfuUdp *const u = &s->wifi.udp;
+	out[0] = u->txPackets;
+	out[1] = u->txUnicast;
+	out[2] = u->txBroadcast;
+	out[3] = u->txFallback;
+	out[4] = u->txErrors;
+	out[5] = u->txBytes;
+	out[6] = u->rxPackets;
+	out[7] = u->rxDelivered;
+	out[8] = u->rxIgnored;
+	out[9] = u->rxOwn;
+	out[10] = u->rxBadMagic + u->rxBadVersion + u->rxBadLength;
+	out[11] = u->rxErrors;
+	out[12] = u->rxBytes;
+	out[13] = s->wifi.rxDropped;
+	out[14] = s->wifi.polls;
+	out[15] = s->wifiStubTx;
+}
+
+// ---------------------------------------------------------------------------
 // Public C API used by tools/emu/virtual_link.py
 // ---------------------------------------------------------------------------
 void simIrWorldReset(void)
@@ -502,7 +688,7 @@ void simInitIr(SimLink *const s, const uint32_t timeout, const uint16_t id)
 
 int simStep(SimLink *const s, const uint32_t in, const uint32_t now)
 {
-	if(s->udpMode)
+	if(s->udpMode || s->wifiMode)
 		s->udpNowMs = (uint32_t)(((uint64_t)now * 1000u) / 16777216u);
 	linkChannelStep(&s->ch, (uint16_t)(in & LINK_WIRE_MASK), now);
 	if(s->irMode)
@@ -515,6 +701,10 @@ int simStep(SimLink *const s, const uint32_t in, const uint32_t now)
 	else if(s->udpMode)
 	{
 		rfuUdpPoll(&s->udp);
+	}
+	else if(s->wifiMode)
+	{
+		rfuTransportPoll(&s->wifiTransport);
 	}
 	return s->ch.active ? 1 : 0;
 }

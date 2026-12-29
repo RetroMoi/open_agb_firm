@@ -61,6 +61,12 @@ def _load_lib():
         lib.simUdpWorldReset.restype = None
         lib.simUdpStats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
         lib.simUdpStats.restype = None
+        lib.simInitWifi.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint16]
+        lib.simInitWifi.restype = None
+        lib.simWifiWorldReset.argtypes = []
+        lib.simWifiWorldReset.restype = None
+        lib.simWifiStats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        lib.simWifiStats.restype = None
         lib.simSetInfoFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint8]
         lib.simSetInfoFlags.restype = None
         lib.simDiagValid.argtypes = [ctypes.c_void_p]
@@ -192,6 +198,23 @@ class VirtualUdpMedium:
         self.tx_missed = 0
 
 
+class VirtualWifiMedium:
+    """Shared in-process virtual LAN for the W4 Wi-Fi transport mode.
+
+    Each node runs the real RfuTransport + wifi_rfu.c + rfu_udp.c stack; a
+    stub WifiStation in C routes datagrams between nodes like a LAN broadcast
+    domain (broadcast reaches all stations including the sender; unicast by
+    IP). IPs are 127.0.0.1..8, port 47800."""
+
+    def __init__(self):
+        self.lib = _load_lib()
+        self.lib.simWifiWorldReset()
+        # API compatibility with VirtualMedium / VirtualUdpMedium.
+        self.tx_unicast = 0
+        self.tx_broadcast = 0
+        self.tx_missed = 0
+
+
 class VirtualLinkNode:
     """ARM11 side of one console's KEYCNT link channel (real C state machine)."""
 
@@ -214,6 +237,11 @@ class VirtualLinkNode:
                 raise ValueError("transport='udp' requires a VirtualUdpMedium")
             self._send_cb = None
             self.lib.simInitUdp(self._state, timeout, node_id)
+        elif transport == 'wifi':
+            if medium is not None and not isinstance(medium, VirtualWifiMedium):
+                raise ValueError("transport='wifi' requires a VirtualWifiMedium")
+            self._send_cb = None
+            self.lib.simInitWifi(self._state, timeout, node_id)
         else:
             self._send_cb = SEND_FN(self._send)
             self.lib.simInit(self._state, timeout, node_id, self._send_cb, None)
@@ -289,4 +317,13 @@ class VirtualLinkNode:
                 'tx_errors', 'tx_bytes', 'rx_packets', 'rx_delivered',
                 'rx_ignored', 'rx_own', 'rx_bad_magic', 'rx_bad_version',
                 'rx_bad_length', 'rx_errors', 'rx_bytes', 'rx_queue_drops')
+        return dict(zip(keys, (int(v) for v in out)))
+
+    def wifi_stats(self):
+        out = (ctypes.c_uint32 * 16)()
+        self.lib.simWifiStats(self._state, out)
+        keys = ('tx_packets', 'tx_unicast', 'tx_broadcast', 'tx_fallback',
+                'tx_errors', 'tx_bytes', 'rx_packets', 'rx_delivered',
+                'rx_ignored', 'rx_own', 'rx_bad', 'rx_errors', 'rx_bytes',
+                'queue_drops', 'polls', 'sta_tx')
         return dict(zip(keys, (int(v) for v in out)))
