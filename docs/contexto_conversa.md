@@ -739,6 +739,11 @@ Consequências práticas (seguir sempre):
         no modelo virtual). No hardware, rodar com `wirelessShim=false` e
         `wirelessShim=true` e ler o `.sav` com `read_perf_sav.py` para a matriz
         de baseline do Goal.
+      - **29/12 — baseline Fase 0 documentada**: criado
+        `docs/baseline_fase0.md` com artefatos/hashes (firmware release, shim,
+        backup upstream), matriz virtual dos 4 modos (pendências de hardware
+        explícitas), corpus por SHA-256 (sem ROMs no repo), evidência da suíte
+        e resultados do `perf_probe` (sem/com shim).
       - **Próximo teste físico (pedir ao usuário)**: backup do firm atual no SD
         → copiar este `open_agb_firm.firm`; `config.ini` com
         `[advanced] wirelessShim=true` e `irDebugLog=true`; (a) Emerald/FireRed
