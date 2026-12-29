@@ -651,6 +651,21 @@ Consequências práticas (seguir sempre):
     (`IODIR=1`, `IOSTATE=0`, `IER[4]=0`), init (`MCR=0x44`, divisor 10), IRQ
     GPIO3_1, taxa/trigger, colisões e distância/iluminação. Ainda não há log
     em tela do core1; se necessário, criar ROM de diagnóstico com contadores.
+  - **Otimização do scanner C (`source/arm11/scan_sio.c`, 28/12)**:
+    `gprof` no host (`scan_c_host` + `scan_sio.c`) mostrou que `pendingTake`
+    levava 87% do tempo (1,00 s de 1,15 s; 12,58M chamadas para o FireRed de
+    16 MiB) porque a tabela de 1024 slots enche de estados bogus vindos de
+    dados interpretados como código e cada miss (sem Bloom) percorria os 1024
+    slots, tocando linhas de cache diferentes (addr+Regs juntos, 233 KiB).
+    Mudanças: (a) `pendAddr[1024]` separado de `pendRegs[1024]` (4 KiB quente);
+    (b) filtro Bloom de 65536 bits (`pendBloom[2048]`, 2 hashes, nunca limpo
+    no take — só em `pendingClear`): `pendingTake` rejeita em O(1) quando o
+    endereço nunca foi inserido e `pendingRecord` com tabela cheia pula o
+    probe quando o Bloom descarta; (c) contador `pendUsed`. Saída idêntica à
+    versão antiga nos benchmarks host; suíte completa do emulador (`6/6`,
+    `5/5`, `1/1`, IR `1/1`, hazards ARM7TDMI) + host shim + `link_test`
+    rfu/ir passando. Correção sugerida para o boot lento (tela preta) do
+    Emerald no hardware, a confirmar com o firmware de diagnóstico.
 - **Plano técnico anterior (histórico, já concluído)**: (a) corrigir a pilha:
   pilha dedicada do shim em EWRAM (`f429378`); (b) construir ambiente virtual
   de testes `tools/emu/` (Unicorn 2.1.4 + Capstone 5; `101b1df`, depois rede

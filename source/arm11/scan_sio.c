@@ -48,6 +48,7 @@
 // keep enough slots that real pending states are not displaced, and never
 // evict an existing state when the table is full (see pendingRecord).
 #define PEND_SLOTS      1024u
+#define PEND_BLOOM_WORDS 2048u // 65536 bits: fast negative filter for misses
 #define REG_COUNT       13u
 #define REG_MAX_VALS    4u
 
@@ -59,7 +60,6 @@ typedef struct
 
 typedef struct
 {
-	uint32_t addr; // 0xFFFFFFFF = empty
 	Regs regs;
 } Pending;
 
@@ -71,7 +71,10 @@ typedef struct
 	SioScanList *out;
 	uint8_t mode;
 	uint32_t curAddr;
-	Pending pend[PEND_SLOTS];
+	uint32_t pendUsed;                 // occupied slots in pendAddr
+	uint32_t pendAddr[PEND_SLOTS];     // 0xFFFFFFFF = empty; hot L1 lookup table
+	uint32_t pendBloom[PEND_BLOOM_WORDS]; // 65536-bit Bloom filter (set on insert)
+	Regs pendRegs[PEND_SLOTS];         // payload, only touched on record/merge/take
 } Ctx;
 
 // The scanner workspace (mostly the 1024-entry pending table, ~233 KiB) is
@@ -228,10 +231,53 @@ static void regsMerge(Regs *dst, const Regs *src)
 // ---------------------------------------------------------------------------
 // Pending branch-target states (forward branches only).
 // ---------------------------------------------------------------------------
+// The address table is kept separate from the payload (Regs, 224 bytes per
+// slot) so pendingTake/pendingRecord only touch a 4 KiB array on the common
+// miss path. Keeping addr inside the 233 KiB payload table made every lookup
+// probe a different cache line: the linear scanner does one lookup per
+// instruction (12.6M for a 16 MiB ROM), which made a 16 MiB scan take tens of
+// seconds on the ARM11.
 static void pendingClear(Ctx *c)
 {
 	for(uint32_t i = 0; i < PEND_SLOTS; i++)
-		c->pend[i].addr = 0xFFFFFFFFu;
+		c->pendAddr[i] = 0xFFFFFFFFu;
+	for(uint32_t i = 0; i < PEND_BLOOM_WORDS; i++)
+		c->pendBloom[i] = 0u;
+	c->pendUsed = 0u;
+}
+
+// Bloom filter bits for an address. The filter has no false negatives and is
+// not cleared on take (only on pendingClear), so a "definitely absent" result
+// avoids probing the full table on the common miss path; a rare false positive
+// just falls through to the exact probe. Without it, once the 1024 slots fill
+// with unreached bogus states from data interpreted as code, every miss scans
+// all 1024 slots (12.6M lookups per 16 MiB ROM -> tens of seconds on ARM11).
+static inline uint32_t pendBloomIdx1(uint32_t addr)
+{
+	const uint32_t h = addr * 2654435761u;
+	return (h >> 16) & 65535u;
+}
+
+static inline uint32_t pendBloomIdx2(uint32_t addr)
+{
+	const uint32_t h = (addr ^ 0x9E3779B9u) * 2246822519u;
+	return (h >> 16) & 65535u;
+}
+
+static inline void pendBloomAdd(Ctx *c, uint32_t addr)
+{
+	const uint32_t i1 = pendBloomIdx1(addr);
+	const uint32_t i2 = pendBloomIdx2(addr);
+	c->pendBloom[i1 >> 5] |= 1u << (i1 & 31u);
+	c->pendBloom[i2 >> 5] |= 1u << (i2 & 31u);
+}
+
+static inline bool pendBloomMaybe(const Ctx *c, uint32_t addr)
+{
+	const uint32_t i1 = pendBloomIdx1(addr);
+	const uint32_t i2 = pendBloomIdx2(addr);
+	return ((c->pendBloom[i1 >> 5] >> (i1 & 31u)) & 1u) &&
+	       ((c->pendBloom[i2 >> 5] >> (i2 & 31u)) & 1u);
 }
 
 static void pendingRecord(Ctx *c, uint32_t target, const Regs *r)
@@ -245,42 +291,52 @@ static void pendingRecord(Ctx *c, uint32_t target, const Regs *r)
 	if(target >= end || end - target < need) return;
 	if(c->mode == SIO_SCAN_MODE_THUMB ? (target & 1u) : (target & 3u)) return;
 
+	// Full table: a target that the Bloom filter rules out cannot be merged,
+	// and there is no empty slot to insert into, so skip the 1024-slot probe.
+	if(c->pendUsed >= PEND_SLOTS && !pendBloomMaybe(c, target)) return;
+
 	const uint32_t h = (target * 2654435761u) & (PEND_SLOTS - 1u);
 	int32_t empty = -1;
 	for(uint32_t i = 0; i < PEND_SLOTS; i++)
 	{
-		Pending *const p = &c->pend[(h + i) & (PEND_SLOTS - 1u)];
-		if(p->addr == target)
+		const uint32_t slot = (h + i) & (PEND_SLOTS - 1u);
+		const uint32_t a = c->pendAddr[slot];
+		if(a == target)
 		{
 			// Merge possible values from all known predecessors.
-			regsMerge(&p->regs, r);
+			regsMerge(&c->pendRegs[slot], r);
 			return;
 		}
-		if(empty < 0 && p->addr == 0xFFFFFFFFu) empty = (int32_t)((h + i) & (PEND_SLOTS - 1u));
+		if(empty < 0 && a == 0xFFFFFFFFu) empty = (int32_t)slot;
 	}
 
 	// Drop the new state if the table is full instead of evicting an older
 	// (possibly real) pending state.
 	if(empty < 0) return;
-	Pending *const p = &c->pend[empty];
-	p->addr = target;
-	p->regs = *r;
+	c->pendAddr[empty] = target;
+	c->pendRegs[empty] = *r;
+	c->pendUsed++;
+	pendBloomAdd(c, target);
 }
 
 static bool pendingTake(Ctx *c, uint32_t addr, Regs *r)
 {
+	if(!pendBloomMaybe(c, addr)) return false;
+
 	const uint32_t h = (addr * 2654435761u) & (PEND_SLOTS - 1u);
 	for(uint32_t i = 0; i < PEND_SLOTS; i++)
 	{
-		Pending *const p = &c->pend[(h + i) & (PEND_SLOTS - 1u)];
-		if(p->addr == addr)
+		const uint32_t slot = (h + i) & (PEND_SLOTS - 1u);
+		const uint32_t a = c->pendAddr[slot];
+		if(a == addr)
 		{
-			*r = p->regs;
-			p->addr = 0xFFFFFFFFu;
+			*r = c->pendRegs[slot];
+			c->pendAddr[slot] = 0xFFFFFFFFu;
+			c->pendUsed--;
 			c->out->pendingHits++;
 			return true;
 		}
-		if(p->addr == 0xFFFFFFFFu) break;
+		if(a == 0xFFFFFFFFu) break;
 	}
 	return false;
 }
