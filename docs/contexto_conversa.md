@@ -793,12 +793,85 @@ Consequências práticas (seguir sempre):
           `shim/shim.bin` **15.076 bytes**, SHA-256
           `AF880D9D109E99DBDEDD1ECFDF53DC85393FF33022F38AE197DDAD64B4BB261B`,
           embutido em `0x1FC10`.
+      - **29/12 — erro de conexão do `LinkWireless_demo` no hardware
+        (fast path já OK: R anima) diagnosticado/instrumentado**:
+        - Logs `ir_debug client.txt`/`ir_debug host.txt` recebidos após o
+          fast path: cliente `frames=580 crc=0 to=0 ab=0`, `rfu.id=11009
+          sent=10 recv=38 drop=5 q=0`, IR `txFrames=10 txBytes=260 rxBytes=1938
+          rxDel=43 badF=0 badCrc=0 i2cErr=0`, `traps=3091 ticks=21297584`;
+          host `frames=15289`, `rfu.id=17550 sent=62 recv=10 drop=0 q=0`, IR
+          `txFrames=62 txBytes=2812 rxBytes=260 rxDel=10`, `traps=99667
+          ticks=521960208` (≈31 s ativo; 60 broadcasts = ~30 s em `HOST`).
+          Contagem: host enviou 60 broadcasts (46 B) + 2 comandos de 16 B
+          (ACK/NACK); cliente recebeu 41 broadcasts + 2 comandos; cliente
+          enviou 10 quadros de 16 B (REQ e/ou heartbeats), todos recebidos
+          pelo host; sem erros CRC/I2C/IR. Cliente parou cedo (~1,27 s de
+          ticks); host ficou em `SERVING`/broadcast por ~31 s sem gerar
+          `HOST_SEND` (não entrou em `messageLoop`; só 60 broadcasts + 2
+          comandos). O snapshot final foi resetado por `CHECK_ERRORS→activate()`
+          (`com=0 st=0 cmd=17`), então não mostrava o handshake.
+        - Causas prováveis atacadas (genéricas): (a) `CONNECT_REQ` era enviado
+          **uma única vez** e `CONNECT_ACK` perdido no IR deixava o cliente em
+          `CONNECTING` para sempre; (b) host **ignorava** `CONNECT_REQ`
+          duplicado do mesmo `client_id` em vez de reenviar o ACK; (c)
+          `CONNECT` só funcionava se o broadcast ainda estivesse marcado
+          `valid` (cache expirado = `ISCONNECTED` devolvia `0x02000000`, que o
+          `LinkRawWireless::keepConnecting` interpreta como sucesso e depois
+          falha em `finishConnection` → "Connect failed 2"); (d) poll de até 16
+          pacotes (`16 × link7Transfer`) e snapshot `ShimDiag` grande podiam
+          rodar dentro de trap de **modo IRQ** (ISRs do jogo no `serve()`/
+          `messageLoop`), somando latência no handler e podendo estourar
+          `cmdTimeout` (15 scanlines) — reforçado pelo relato DS de IRQs
+          atrapalhando IPC/FIFO em wireless+áudio.
+        - Correções (`shim/source/rfu_model.c`, `rfu_net.c`, `sio_model.c`):
+          `CONNECT_REQ` retransmitido em `ISCONNECTED` a cada 0,125 s
+          (`RFU_CONNECT_RETRY_CYCLES = 16777216/8`) enquanto `CONNECTING`;
+          host reenvia `CONNECT_ACK` idempotente (mesmo devid/slot) em REQ
+          duplicado; `CONNECT` aceita entrada expirada do cache de peers e cai
+          para probe broadcast (`dst=0xFFFF`) se não achar, aceitando ACK/NACK
+          de qualquer host nesse modo; `shim_sio_trap_from_irq()` marca trap de
+          modo IRQ e limita poll a 1 pacote por trap de IRQ (normal continua
+          4/16). `RfuState` encolhido para caber em `[0x100,0x1500)` (assert
+          contra `SHIM_NET_STATE_OFFSET`, antes só checava contra `0x1800` e
+          podia invadir `RfuNetState`!); novo `RfuDiagState` em `+0x1700`
+          (100 B, não é limpo por `rfu_reset`) guarda o handshake: campos
+          `host0NetDevid/host0Ttl/clientReqHost/linkPwrLast/isConnLast/compLast`,
+          contadores 16-bit A..J (`reqTx/Rx, ackTx/Rx, nackTx/Rx, hostTx/Rx,
+          cliTx/Rx, cliAckTx/Rx, linkPwrCnt, connectCmdCnt/Found/RetryCnt,
+          discTx/Rx, bcastRx, hostStartCnt`) e ring de 16 eventos 16-bit
+          (CONNECT_CMD/REQ_TX/REQ_RX/ACK_TX/ACK_RX/NACK/RETRY/ISCONN_DONE/
+          CONCOMPL/LINKPWR/BCAST_NEW/CLIENT_SEND_RX/TX/HOST_SEND_TX/RX, só os
+          3 primeiros de cada tipo de dados entram no ring). `ShimDiag`
+          redesenhado para 58 u32 (232 B ≤ `LINK_MAX_PAYLOAD`); `ir_debug.txt`
+          ganhou linhas `shim.hs` e `shim.ev` (16 eventos em ordem, mais
+          antigo primeiro; slots ainda não usados saem `0000`). `tools/emu/
+          virtual_link.py` espelha o novo struct; `shim/test/test_host.c`
+          cobre retry de `CONNECT_REQ` e ACK idempotente; `test_linkwireless.py`
+          ganhou `linkwireless_handshake_loss` (dropa 1º REQ e 1º ACK e exige
+          reconexão + troca de mensagens); `test_shim_diag.py` valida os novos
+          contadores/eventos do host.
+        - Testes: host shim PASS (`all shim host tests passed`), `link_test`
+          rfu/ir PASS, `linkwireless_handshake_loss` PASS, `shim_diag` PASS
+          (`seq=12 traps=17745`); suíte completa do emulador verde
+          (`EXIT=0`: test_demo 6/6, test_wireless 5/5, linkwireless 2/2
+          [demo + handshake_loss], linkwireless_ir 1/1, shim_diag 1/1,
+          perf_probe 2/2, ARM7TDMI hazards, irq_trap_lr).
+        - **Firmware release novo**: `open_agb_firm.firm` **158.208 bytes
+          (29/12 13:19)**, SHA-256
+          `0E1EDCCD7D86239C446358D899D3D9DFF6B9395869A7D7A64E3DD58F1FFA2230`;
+          `shim/shim.bin` **17.312 bytes**, SHA-256
+          `A1A7B56E0838813171B21CFC017C8CBF2A22A82FB9C7FDEB4558A3DEF509EA96`,
+          embutido em `0x1FC10` (corpo idêntico).
       - **Próximo teste físico (pedir ao usuário)**: backup do firm atual no SD
-        → copiar o firmware release acima; testar `LinkWireless_demo` (host `L`
-        / cliente `R`/`START`/`A`) com `irDebugLog=true` e depois `false`;
-        confirmar `messageLoop`; enviar `ir_debug.txt` dos dois se ainda travar
-        e `boot_debug.txt` do FireRed/Emerald; rodar `perf_probe` e `cave_probe`
-        quando possível.
+        → copiar o firmware release acima; config `irDebugLog=true`; testar
+        `LinkWireless_demo` (host `L` / cliente `R`/`START`/`A`) com sensores
+        frente a frente; **anotar a mensagem exata de erro na tela de cada 3DS**
+        (ex.: `Connect failed 2/3`, `Accept failed`, `Error`) e, após o erro,
+        apertar **DOWN** nos dois (para `activate()` gerar um snapshot final
+        com os contadores/eventos preservados) antes de copiar
+        `ir_debug.txt` dos dois; confirmar `messageLoop` (`Player #0/#1`,
+        `p0/p1`, `A`); enviar `boot_debug.txt` do FireRed/Emerald; rodar
+        `perf_probe` e `cave_probe` quando possível.
       - **Probe de cave FCRAM (`tools/probe/cave_probe/cave_probe.gba`,
         56.332 bytes, commit `090720f`)**: testa escrita/leitura de 32/16/8
         bits em `0x09F60000`, `0x09F70000`, `0x09F80000`, `0x09FFFF00` e

@@ -66,6 +66,27 @@ def test_shim_diag():
     check(d1b['diagSent'] == d1b['seq'],
           'diagSent mismatch: %r' % d1b)
 
+    # Handshake diagnostics on the host: request received, ACK sent, signal
+    # level reporting the client slot, host transfers and client heartbeats.
+    def ev_types(d):
+        out = []
+        for w in d['rfuEvPack']:
+            out.append((w & 0xffff) >> 12)
+            out.append(((w >> 16) & 0xffff) >> 12)
+        return out
+
+    check((d1b['rfuHostClient0NetDevid'] & 0xffff) != 0,
+          'host client slot devid missing: %08X' % d1b['rfuHostClient0NetDevid'])
+    check((d1b['rfuCntA'] & 0xffff) >= 1, 'connectReqRx missing: %08X' % d1b['rfuCntA'])
+    check((d1b['rfuCntB'] >> 16) >= 1, 'connectAckTx missing: %08X' % d1b['rfuCntB'])
+    check(d1b['rfuLinkPwrLast'] != 0,
+          'host LINKPWR never reported the client: %08X' % d1b['rfuLinkPwrLast'])
+    check((d1b['rfuCntD'] >> 16) >= 1, 'hostSendTx missing: %08X' % d1b['rfuCntD'])
+    check((d1b['rfuCntE'] & 0xffff) >= 1, 'clientSendRx missing: %08X' % d1b['rfuCntE'])
+    ev = ev_types(d1b)
+    for want in (2, 3, 10, 12, 14):  # REQ_RX, ACK_TX, LINKPWR, CLIENT_SEND_RX, HOST_SEND_TX
+        check(want in ev, 'host event type %d missing from ring %r' % (want, ev))
+
     # Keep the connection healthy while snapshots flow.
     p.check_no_errors()
     p.check_stats()

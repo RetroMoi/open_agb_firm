@@ -36,6 +36,9 @@ extern u32 shim_get_ticks(void);
 
 #define RFU_DEF_TIMEOUT     32u  // Frames (~533 ms).
 #define RFU_DEF_RTXMAX      4u
+// Retry interval for CONNECT_REQ while the game polls ISCONNECTED (busy loop
+// in LinkWireless::keepConnecting). In 16.78 MHz cycles (0.125 s).
+#define RFU_CONNECT_RETRY_CYCLES (16777216u / 8u)
 #define BCST_ANNOUNCE_VB    30u
 #define RFU_HOST_TTL        240u
 #define RFU_POLL_CYCLES     4096u
@@ -161,10 +164,12 @@ typedef struct
 		u16 devid;
 		u16 clnum;
 		u16 host_id;
-		u16 host_ttl;
+		u16 reqid;          // Requested host device id (for CONNECT retries).
+		u32 last_req_ticks; // Tick time of the last CONNECT_REQ send.
 		u8  frame_reads;
 		u8  qhead;
 		u8  qcount;
+		u8  pad;
 		RfuClientPkt pkts[RFU_PKT_QUEUE_SIZE];
 	} client;
 	RfuPeerBcst peer_bcst[MAX_RFU_PEERS];
@@ -173,8 +178,32 @@ typedef struct
 
 #define S ((RfuState*)(SHIM_STATE_BASE + SHIM_RFU_STATE_OFFSET))
 
-// RfuState must fit in the state region and never reach the shim stack.
-typedef char rfu_state_fits[(SHIM_RFU_STATE_OFFSET + sizeof(RfuState) <= SHIM_STATE_SIZE) ? 1 : -1];
+// Handshake diagnostics live in their own state region and are NOT cleared by
+// rfu_reset(): after a CHECK_ERRORS -> activate() reset, ir_debug.txt still
+// shows the counters and the event ring of the failed connection attempt.
+typedef struct
+{
+	u32 host0NetDevid;
+	u32 host0Clttl;
+	u32 clientReqHost;
+	u32 linkPwrLast;
+	u32 isConnLast;
+	u32 compLast;
+	u16 cReqTx, cReqRx, cAckTx, cAckRx, cNackTx, cNackRx;
+	u16 cHostTx, cHostRx, cCliTx, cCliRx, cCliAckTx, cCliAckRx;
+	u16 linkPwrCnt, connectCmdCnt, connectCmdFound, connectRetryCnt;
+	u16 discTx, discRx, bcastRx, hostStartCnt;
+	u32 evSeq;
+	u16 ev[16];
+	u32 lastBcastDevid;
+	u32 lastLinkPwrLogged;
+} RfuDiagState;
+
+#define D ((RfuDiagState*)(SHIM_STATE_BASE + SHIM_DIAG_STATE_OFFSET))
+
+// RfuState/RfuNetState/RfuDiagState must not overlap each other or the stack.
+typedef char rfu_state_fits[(SHIM_RFU_STATE_OFFSET + sizeof(RfuState) <= SHIM_NET_STATE_OFFSET) ? 1 : -1];
+typedef char rfu_diag_state_fits[(SHIM_DIAG_STATE_OFFSET + sizeof(RfuDiagState) <= SHIM_STATE_SIZE) ? 1 : -1];
 
 #define rfu_prev_data      (S->prev_data)
 #define rfu_comstate       (S->comstate)
@@ -267,6 +296,27 @@ static u16 new_devid(void)
 	}
 }
 
+static void rfu_event(u16 ev)
+{
+	D->ev[D->evSeq & 15u] = ev;
+	D->evSeq++;
+}
+
+static void rfu_count(u16 *const c)
+{
+	if (*c != 0xFFFFu)
+		(*c)++;
+}
+
+// Counts every occurrence; logs only the first few into the small event ring
+// so handshake events are not evicted by steady-state data traffic.
+static void rfu_count_event(u16 *const c, u16 ev)
+{
+	rfu_count(c);
+	if (*c <= 3u)
+		rfu_event(ev);
+}
+
 static void rfu_send(u16 client_id, const u32 *pkt, unsigned len)
 {
 	rfu_net_send(client_id, pkt, len);
@@ -318,6 +368,18 @@ static void rfu_net_send_data(u16 client_id, u32 ptype, u32 h, const u32 *pload,
 	rfu_send(client_id, pkt.header, 12u + plen);
 }
 
+// Sends (or retransmits) CONNECT_REQ to the cached host node id. host_id ==
+// 0xFFFF is a broadcast probe when the requested host was not in the peer
+// cache; the matching host ACKs with its real node id.
+static void rfu_send_connect_req(void)
+{
+	const u16 dst = rfu_client.host_id ? rfu_client.host_id : 0xFFFFu;
+	rfu_net_send_cmd(dst, NET_RFU_CONNECT_REQ, rfu_client.reqid);
+	rfu_client.last_req_ticks = shim_get_ticks();
+	rfu_count(&D->cReqTx);
+	rfu_event((u16)(SHIM_DIAG_EVT_CONNECT_REQ_TX | (rfu_client.reqid & 0x0FFFu)));
+}
+
 bool rfu_is_waiting(void)
 {
 	return rfu_comstate == RFU_COMSTATE_WAITEVENT || rfu_comstate == RFU_COMSTATE_WAITRESP;
@@ -333,16 +395,34 @@ void rfu_get_diag(ShimDiag *const d)
 	d->rfuState = rfu_state;
 	d->rfuCmd = rfu_cmd;
 	d->rfuPlen = rfu_plen;
-	d->rfuCnt = rfu_cnt;
-	d->rfuTimeoutCycles = rfu_timeout_cycles;
-	d->rfuRespTimeout = rfu_resp_timeout;
-	d->rfuPollCycles = rfu_poll_cycles;
 	d->rfuHostDevid = rfu_host.devid;
 	d->rfuClientDevid = rfu_client.devid;
 	d->rfuClientClnum = rfu_client.clnum;
 	d->rfuClientHostId = rfu_client.host_id;
 	d->rfuClientQcount = rfu_client.qcount;
 	d->rfuPeerValid = peers;
+	d->rfuHostClient0NetDevid = ((u32)rfu_host.clients[0].client_id << 16) | rfu_host.clients[0].devid;
+	d->rfuHostClient0Ttl = rfu_host.clients[0].clttl;
+	d->rfuClientReqidHostId = ((u32)rfu_client.reqid << 16) | rfu_client.host_id;
+	d->rfuLinkPwrLast = D->linkPwrLast;
+	d->rfuIsConnLast = D->isConnLast;
+	d->rfuCompLast = D->compLast;
+	d->rfuCntA = ((u32)D->cReqTx << 16) | D->cReqRx;
+	d->rfuCntB = ((u32)D->cAckTx << 16) | D->cAckRx;
+	d->rfuCntC = ((u32)D->cNackTx << 16) | D->cNackRx;
+	d->rfuCntD = ((u32)D->cHostTx << 16) | D->cHostRx;
+	d->rfuCntE = ((u32)D->cCliTx << 16) | D->cCliRx;
+	d->rfuCntF = ((u32)D->cCliAckTx << 16) | D->cCliAckRx;
+	d->rfuCntG = ((u32)D->linkPwrCnt << 16) | D->connectCmdCnt;
+	d->rfuCntH = ((u32)D->connectCmdFound << 16) | D->connectRetryCnt;
+	d->rfuCntI = ((u32)D->discTx << 16) | D->discRx;
+	d->rfuCntJ = ((u32)D->bcastRx << 16) | D->hostStartCnt;
+	d->rfuEvSeq = D->evSeq;
+	for (i = 0; i < 16; i++)
+	{
+		const u16 ev = D->ev[(D->evSeq - 16u + i) & 15u];
+		d->rfuEvPack[i >> 1] |= (u32)ev << ((i & 1u) ? 16u : 0u);
+	}
 }
 
 void rfu_reset(void)
@@ -422,6 +502,13 @@ static s32 rfu_process_command(void)
 				rfu_buf[0] = 0xffffffffu;
 			else
 				rfu_buf[0] = 0;
+			D->linkPwrLast = rfu_buf[0];
+			rfu_count(&D->linkPwrCnt);
+			if (D->linkPwrLast != D->lastLinkPwrLogged)
+			{
+				D->lastLinkPwrLogged = D->linkPwrLast;
+				rfu_event((u16)(SHIM_DIAG_EVT_LINKPWR | (D->linkPwrLast ? 1u : 0u)));
+			}
 			return 1;
 
 		case RFU_CMD_BCRD_START:
@@ -456,6 +543,7 @@ static s32 rfu_process_command(void)
 				rfu_host.devid = new_devid();
 				memset(rfu_host.clients, 0, sizeof(rfu_host.clients));
 				rfu_state = RFU_STATE_HOST;
+				rfu_count(&D->hostStartCnt);
 			}
 			rfu_host.tx_ttl = 0xff;
 			return 0;
@@ -484,18 +572,30 @@ static s32 rfu_process_command(void)
 			if (rfu_state == RFU_STATE_HOST)
 				return -1;
 			{
-				u16 reqid = (u16)(rfu_buf[0] & 0xffffu);
+				const u16 reqid = (u16)(rfu_buf[0] & 0xffffu);
+				u16 host_id = 0;
+				// Match even a stale cache entry (broadcast expired) so a
+				// server shown in the menu stays connectable. Peer slots keep
+				// their client_id/device_id after valid is cleared.
 				for (i = 0; i < MAX_RFU_PEERS; i++)
 				{
-					if (rfu_peer_bcst[i].valid && rfu_peer_bcst[i].device_id == reqid)
+					if (rfu_peer_bcst[i].client_id &&
+					    rfu_peer_bcst[i].device_id == reqid)
 					{
-						rfu_client.host_id = rfu_peer_bcst[i].client_id;
-						rfu_client.host_ttl = 0;
-						rfu_net_send_cmd(rfu_client.host_id, NET_RFU_CONNECT_REQ, reqid);
-						rfu_state = RFU_STATE_CONNECTING;
-						return 0;
+						host_id = rfu_peer_bcst[i].client_id;
+						rfu_peer_bcst[i].valid = 1;
+						rfu_peer_bcst[i].ttl = 0xff;
+						break;
 					}
 				}
+				rfu_client.reqid = reqid;
+				rfu_client.host_id = host_id ? host_id : 0xFFFFu;
+				rfu_state = RFU_STATE_CONNECTING;
+				rfu_count(&D->connectCmdCnt);
+				if (host_id)
+					rfu_count(&D->connectCmdFound);
+				rfu_event((u16)(SHIM_DIAG_EVT_CONNECT_CMD | (host_id ? 1u : 0u)));
+				rfu_send_connect_req();
 			}
 			return 0;
 
@@ -503,22 +603,47 @@ static s32 rfu_process_command(void)
 			if (rfu_state == RFU_STATE_HOST)
 				return -1;
 			if (rfu_state == RFU_STATE_CONNECTING)
+			{
+				// The game polls ISCONNECTED in a tight loop; retransmit
+				// CONNECT_REQ when the IR link drops the request or the ACK.
+				const u32 now = shim_get_ticks();
+				if ((s32)(now - rfu_client.last_req_ticks) >= (s32)RFU_CONNECT_RETRY_CYCLES)
+				{
+					rfu_count(&D->connectRetryCnt);
+					rfu_event(SHIM_DIAG_EVT_CONNECT_RETRY);
+					rfu_send_connect_req();
+				}
 				rfu_buf[0] = RFU_CONN_INPROGRESS;
+			}
 			else if (rfu_state == RFU_STATE_IDLE)
+			{
 				rfu_buf[0] = RFU_CONN_FAILED;
+				D->isConnLast = rfu_buf[0];
+				rfu_event(SHIM_DIAG_EVT_ISCONN_DONE | 1u);
+			}
 			else
+			{
 				rfu_buf[0] = rfu_client.devid | ((u32)rfu_client.clnum << 16);
+				D->isConnLast = rfu_buf[0];
+				rfu_event(SHIM_DIAG_EVT_ISCONN_DONE | 2u);
+			}
 			return 1;
 
 		case RFU_CMD_CONCOMPL:
 			if (rfu_state == RFU_STATE_HOST)
 				return -1;
 			if (rfu_state == RFU_STATE_CLIENT)
+			{
 				rfu_buf[0] = rfu_client.devid | ((u32)rfu_client.clnum << 16);
+				D->compLast = rfu_buf[0];
+				rfu_event(SHIM_DIAG_EVT_CONCOMPL | 1u);
+			}
 			else
 			{
 				rfu_buf[0] = RFU_CONN_COMP_FAIL;
 				rfu_state = RFU_STATE_IDLE;
+				D->compLast = rfu_buf[0];
+				rfu_event(SHIM_DIAG_EVT_CONCOMPL);
 			}
 			return 1;
 
@@ -546,15 +671,19 @@ static s32 rfu_process_command(void)
 				{
 					for (i = 0; i < 4; i++)
 						if (rfu_host.clients[i].devid)
+						{
+							rfu_count_event(&D->cHostTx, SHIM_DIAG_EVT_HOST_SEND_TX);
 							rfu_net_send_data(rfu_host.clients[i].client_id,
 								NET_RFU_HOST_SEND, rfu_tx_buf.blen, rfu_tx_buf.buf,
 								rfu_tx_buf.blen);
+						}
 				}
 			}
 			else if (rfu_state == RFU_STATE_CLIENT)
 			{
 				if (rfu_tx_buf.blen <= 16u)
 				{
+					rfu_count_event(&D->cCliTx, SHIM_DIAG_EVT_CLIENT_SEND_TX);
 					rfu_net_send_data(rfu_client.host_id, NET_RFU_CLIENT_SEND,
 						((u32)rfu_tx_buf.blen << 24) |
 						((u32)rfu_client.clnum << 16) | rfu_client.devid,
@@ -618,6 +747,7 @@ static s32 rfu_process_command(void)
 			{
 				rfu_net_send_cmd(rfu_client.host_id, NET_RFU_DISCONNECT,
 					rfu_client.devid | ((u32)rfu_client.clnum << 16));
+				rfu_count(&D->discTx);
 				rfu_state = RFU_STATE_IDLE;
 			}
 			else if (rfu_state == RFU_STATE_HOST)
@@ -627,6 +757,7 @@ static s32 rfu_process_command(void)
 					{
 						rfu_net_send_cmd(rfu_host.clients[i].client_id, NET_RFU_DISCONNECT,
 							rfu_host.clients[i].devid | (i << 16));
+						rfu_count(&D->discTx);
 						memset(&rfu_host.clients[i], 0, sizeof(rfu_host.clients[i]));
 					}
 			}
@@ -885,9 +1016,6 @@ static void rfu_receive(const u8 *buf8, unsigned len, u16 client_id)
 		u32 ptype = upack32(&buf8[4]);
 		u32 hdata = upack32(&buf8[8]);
 
-		if (client_id == rfu_client.host_id)
-			rfu_client.host_ttl = 0;
-
 		switch (ptype)
 		{
 			case NET_RFU_BROADCAST:
@@ -911,36 +1039,75 @@ static void rfu_receive(const u8 *buf8, unsigned len, u16 client_id)
 					rfu_peer_bcst[slot].ttl = 0xff;
 					for (j = 0; j < 6; j++)
 						rfu_peer_bcst[slot].data[j] = upack32(&payl[j * 4]);
+					rfu_count(&D->bcastRx);
+					if (rfu_peer_bcst[slot].device_id != (u16)D->lastBcastDevid)
+					{
+						D->lastBcastDevid = rfu_peer_bcst[slot].device_id;
+						rfu_event(SHIM_DIAG_EVT_BCAST_RX_NEW);
+					}
 				}
 				break;
 
 			case NET_RFU_CONNECT_REQ:
 				if (rfu_state == RFU_STATE_HOST)
 				{
+					u32 slot = 0xFFu;
 					for (i = 0; i < 4; i++)
 						if (rfu_host.clients[i].devid &&
 						    rfu_host.clients[i].client_id == client_id)
-							return;
-					for (i = 0; i < 4; i++)
-						if (!rfu_host.clients[i].devid)
 						{
-							u16 newid = new_devid();
-							rfu_host.clients[i].devid = newid;
-							rfu_host.clients[i].client_id = client_id;
-							rfu_host.clients[i].clttl = 0;
-							rfu_net_send_cmd(client_id, NET_RFU_CONNECT_ACK,
-								newid | (i << 16));
-							return;
+							// Duplicate request (ACK was lost or the client
+							// retried): re-send the same ACK idempotently.
+							slot = i;
+							break;
 						}
-					rfu_net_send_cmd(client_id, NET_RFU_CONNECT_NACK, 0);
+					if (slot == 0xFFu)
+						for (i = 0; i < 4; i++)
+							if (!rfu_host.clients[i].devid)
+							{
+								slot = i;
+								break;
+							}
+					rfu_count_event(&D->cReqRx,
+						(u16)(SHIM_DIAG_EVT_CONNECT_REQ_RX | slot));
+					if (slot != 0xFFu)
+					{
+						RfuHostClient *const c = &rfu_host.clients[slot];
+						if (!c->devid)
+						{
+							c->devid = new_devid();
+							c->client_id = client_id;
+						}
+						c->clttl = 0;
+						rfu_count(&D->cAckTx);
+						rfu_event((u16)(SHIM_DIAG_EVT_CONNECT_ACK_TX | slot));
+						rfu_net_send_cmd(client_id, NET_RFU_CONNECT_ACK,
+							c->devid | (slot << 16));
+					}
+					else
+					{
+						rfu_count(&D->cNackTx);
+						rfu_event(SHIM_DIAG_EVT_CONNECT_NACK_TX);
+						rfu_net_send_cmd(client_id, NET_RFU_CONNECT_NACK, 0);
+					}
 				}
 				else
+				{
+					rfu_count_event(&D->cReqRx,
+						(SHIM_DIAG_EVT_CONNECT_REQ_RX | 0xFFu));
+					rfu_count(&D->cNackTx);
+					rfu_event(SHIM_DIAG_EVT_CONNECT_NACK_TX);
 					rfu_net_send_cmd(client_id, NET_RFU_CONNECT_NACK, 0);
+				}
 				break;
 
 			case NET_RFU_CONNECT_ACK:
-				if (rfu_state == RFU_STATE_CONNECTING && client_id == rfu_client.host_id)
+				if (rfu_state == RFU_STATE_CONNECTING &&
+				    (client_id == rfu_client.host_id || rfu_client.host_id == 0xFFFFu))
 				{
+					rfu_count(&D->cAckRx);
+					rfu_event((u16)(SHIM_DIAG_EVT_CONNECT_ACK_RX |
+						((hdata >> 16) & 0x3u)));
 					memset(&rfu_client, 0, sizeof(rfu_client));
 					rfu_client.devid = (u16)(hdata & 0xffffu);
 					rfu_client.clnum = (u16)((hdata >> 16) & 0x3u);
@@ -950,8 +1117,13 @@ static void rfu_receive(const u8 *buf8, unsigned len, u16 client_id)
 				break;
 
 			case NET_RFU_CONNECT_NACK:
-				if (rfu_state == RFU_STATE_CONNECTING && client_id == rfu_client.host_id)
+				if (rfu_state == RFU_STATE_CONNECTING &&
+				    (client_id == rfu_client.host_id || rfu_client.host_id == 0xFFFFu))
+				{
+					rfu_count(&D->cNackRx);
+					rfu_event(SHIM_DIAG_EVT_CONNECT_NACK_RX);
 					rfu_state = RFU_STATE_IDLE;
+				}
 				break;
 
 			case NET_RFU_DISCONNECT:
@@ -961,10 +1133,14 @@ static void rfu_receive(const u8 *buf8, unsigned len, u16 client_id)
 					u16 cldid = (u16)(hdata & 0xffffu);
 					if (rfu_host.clients[clnum].devid == cldid &&
 					    rfu_host.clients[clnum].client_id == client_id)
+					{
+						rfu_count(&D->discRx);
 						memset(&rfu_host.clients[clnum], 0, sizeof(rfu_host.clients[clnum]));
+					}
 				}
 				else if (rfu_state == RFU_STATE_CLIENT && client_id == rfu_client.host_id)
 				{
+					rfu_count(&D->discRx);
 					memset(&rfu_client, 0, sizeof(rfu_client));
 					rfu_state = RFU_STATE_IDLE;
 				}
@@ -976,6 +1152,9 @@ static void rfu_receive(const u8 *buf8, unsigned len, u16 client_id)
 					u32 blen = hdata & 0x7fu;
 					if (len >= blen + 12)
 					{
+						rfu_count_event(&D->cHostRx,
+							(u16)(SHIM_DIAG_EVT_HOST_SEND_RX | (blen & 0x0FFFu)));
+						rfu_count(&D->cCliAckTx);
 						rfu_net_send_cmd(client_id, NET_RFU_CLIENT_ACK,
 							rfu_client.devid | ((u32)rfu_client.clnum << 16));
 						if (rfu_client.qcount < RFU_PKT_QUEUE_SIZE)
@@ -997,10 +1176,14 @@ static void rfu_receive(const u8 *buf8, unsigned len, u16 client_id)
 					u16 cdevid = (u16)(hdata & 0xffffu);
 					u32 clid = (hdata >> 16) & 0x3u;
 					u32 blen = hdata >> 24;
-					if (cdevid && rfu_host.clients[clid].devid == cdevid &&
-					    rfu_host.clients[clid].client_id == client_id &&
-					    blen <= sizeof(rfu_host.clients[clid].pkts[0].data) &&
-					    len >= blen + 12)
+					const bool valid = cdevid && clid < 4u &&
+						rfu_host.clients[clid].devid == cdevid &&
+						rfu_host.clients[clid].client_id == client_id &&
+						blen <= sizeof(rfu_host.clients[clid].pkts[0].data) &&
+						len >= blen + 12;
+					rfu_count_event(&D->cCliRx,
+						(u16)(SHIM_DIAG_EVT_CLIENT_SEND_RX | (valid ? clid : 0xFu)));
+					if (valid)
 					{
 						rfu_host.clients[clid].clttl = 0;
 						if (rfu_host.clients[clid].qcount < RFU_PKT_QUEUE_SIZE && blen)
@@ -1019,6 +1202,7 @@ static void rfu_receive(const u8 *buf8, unsigned len, u16 client_id)
 				{
 					u32 devid = hdata & 0xffffu;
 					u32 clid = (hdata >> 16) & 0x3u;
+					rfu_count(&D->cCliAckRx);
 					if (devid && rfu_host.clients[clid].devid == devid &&
 					    rfu_host.clients[clid].client_id == client_id)
 						rfu_host.clients[clid].clttl = 0;

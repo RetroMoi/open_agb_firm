@@ -23,6 +23,11 @@ uint16_t shim_sio_hw_get_siocnt(void);
 void     shim_sio_hw_set_siocnt(uint16_t val);
 void     shim_sio_hw_set_siodata32(uint32_t val);
 uint32_t shim_get_ticks(void);
+// Non-zero while emulating a trapped SIO instruction executed from IRQ mode
+// (e.g. the game's serial ISR inside LinkSPI async transfers). Used by the
+// network layer to bound the number of link frames per trap so an IRQ handler
+// is never delayed by draining a burst of queued RFU packets.
+uint8_t  shim_sio_trap_from_irq(void);
 
 // IRQ hook entry: returns 0 to forward to the BIOS IRQ dispatcher (0x128) or
 // 1 when the IRQ was consumed internally (periodic tick).

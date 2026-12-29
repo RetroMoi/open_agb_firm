@@ -722,13 +722,17 @@ static void writeIrDebugLog(const u32 frame)
 	OAF_linkGetDiag(&d);
 	char buf[1280]; // worst-case width of all diagnostic lines
 	memset(buf, ' ', sizeof(buf)); // avoid stale tail (fsQuickWrite doesn't truncate)
+	// Event ring: 16 x 16-bit events packed two per word, oldest first.
+	const u32 *const evp = d.shimDiag.rfuEvPack;
 	const u32 n = ee_snprintf(buf, sizeof(buf),
 		"frame=%u core1=%u link.frames=%u crc=%u to=%u ab=%u gl=%u st=%u act=%u cmd=%02X pos=%u out=%04X\n"
 		"rfu.id=%u sent=%u sendErr=%u recv=%u drop=%u q=%u\n"
 		"ir.ready=%u txAct=%u txFrames=%u txDrop=%u txBytes=%u txQOvf=%u txQ=%u txLen=%u txPos=%u\n"
 		"ir.rxBytes=%u rxDel=%u badF=%u badCrc=%u i2cErr=%u irq=%u\n"
 		"shim.v=%u seq=%u traps=%u ticks=%u lr=%08X spsr=%08X imm=%02X siocnt=%04X rcnt=%04X\n"
-		"shim.rfu com=%u st=%u cmd=%02X plen=%u cnt=%u to=%u rto=%u poll=%u host=%04X cli=%04X/%u hid=%04X qc=%u peers=%u\n"
+		"shim.rfu com=%u st=%u cmd=%02X plen=%u host=%04X cli=%04X/%u hid=%04X qc=%u peers=%u\n"
+		"shim.hs h0=%08X ttl=%u cli=%08X lp=%08X ic=%08X cp=%08X cnt=%08X %08X %08X %08X %08X %08X %08X %08X %08X %08X\n"
+		"shim.ev seq=%u %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X %04X\n"
 		"shim.net fl=%u sent=%u recv=%u sErr=%u pErr=%u lseq=%u lret=%u lre=%u now=%u retry=%u next=%u dSent=%u\n",
 		(unsigned)frame, (unsigned)d.core1Loops,
 		(unsigned)d.linkFrames, (unsigned)d.linkCrcErrors, (unsigned)d.linkTimeouts,
@@ -750,13 +754,28 @@ static void writeIrDebugLog(const u32 frame)
 		(unsigned)d.shimDiag.siocnt & 0xFFFFu, (unsigned)d.shimDiag.rcnt & 0xFFFFu,
 		(unsigned)d.shimDiag.rfuComstate, (unsigned)d.shimDiag.rfuState,
 		(unsigned)d.shimDiag.rfuCmd & 0xFFu, (unsigned)d.shimDiag.rfuPlen & 0xFFu,
-		(unsigned)d.shimDiag.rfuCnt, (unsigned)d.shimDiag.rfuTimeoutCycles,
-		(unsigned)d.shimDiag.rfuRespTimeout, (unsigned)d.shimDiag.rfuPollCycles,
 		(unsigned)d.shimDiag.rfuHostDevid & 0xFFFFu,
 		(unsigned)d.shimDiag.rfuClientDevid & 0xFFFFu,
 		(unsigned)d.shimDiag.rfuClientClnum & 0xFFFFu,
 		(unsigned)d.shimDiag.rfuClientHostId & 0xFFFFu,
 		(unsigned)d.shimDiag.rfuClientQcount, (unsigned)d.shimDiag.rfuPeerValid,
+		(unsigned)d.shimDiag.rfuHostClient0NetDevid, (unsigned)d.shimDiag.rfuHostClient0Ttl,
+		(unsigned)d.shimDiag.rfuClientReqidHostId, (unsigned)d.shimDiag.rfuLinkPwrLast,
+		(unsigned)d.shimDiag.rfuIsConnLast, (unsigned)d.shimDiag.rfuCompLast,
+		(unsigned)d.shimDiag.rfuCntA, (unsigned)d.shimDiag.rfuCntB,
+		(unsigned)d.shimDiag.rfuCntC, (unsigned)d.shimDiag.rfuCntD,
+		(unsigned)d.shimDiag.rfuCntE, (unsigned)d.shimDiag.rfuCntF,
+		(unsigned)d.shimDiag.rfuCntG, (unsigned)d.shimDiag.rfuCntH,
+		(unsigned)d.shimDiag.rfuCntI, (unsigned)d.shimDiag.rfuCntJ,
+		(unsigned)d.shimDiag.rfuEvSeq,
+		(unsigned)(evp[0] & 0xFFFFu), (unsigned)(evp[0] >> 16),
+		(unsigned)(evp[1] & 0xFFFFu), (unsigned)(evp[1] >> 16),
+		(unsigned)(evp[2] & 0xFFFFu), (unsigned)(evp[2] >> 16),
+		(unsigned)(evp[3] & 0xFFFFu), (unsigned)(evp[3] >> 16),
+		(unsigned)(evp[4] & 0xFFFFu), (unsigned)(evp[4] >> 16),
+		(unsigned)(evp[5] & 0xFFFFu), (unsigned)(evp[5] >> 16),
+		(unsigned)(evp[6] & 0xFFFFu), (unsigned)(evp[6] >> 16),
+		(unsigned)(evp[7] & 0xFFFFu), (unsigned)(evp[7] >> 16),
 		(unsigned)d.shimDiag.netFlags, (unsigned)d.shimDiag.netSent,
 		(unsigned)d.shimDiag.netReceived, (unsigned)d.shimDiag.netSendErrors,
 		(unsigned)d.shimDiag.netPollErrors, (unsigned)d.shimDiag.netLinkSeq,

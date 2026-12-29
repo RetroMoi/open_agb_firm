@@ -66,7 +66,7 @@ def _load_lib():
 
 
 class ShimDiag(ctypes.Structure):
-    """Mirror of include/shim_diag.h ShimDiag (37 x uint32)."""
+    """Mirror of include/shim_diag.h ShimDiag (58 x uint32)."""
     _fields_ = [
         ('magic', ctypes.c_uint32),
         ('seq', ctypes.c_uint32),
@@ -83,16 +83,30 @@ class ShimDiag(ctypes.Structure):
         ('rfuState', ctypes.c_uint32),
         ('rfuCmd', ctypes.c_uint32),
         ('rfuPlen', ctypes.c_uint32),
-        ('rfuCnt', ctypes.c_uint32),
-        ('rfuTimeoutCycles', ctypes.c_uint32),
-        ('rfuRespTimeout', ctypes.c_uint32),
-        ('rfuPollCycles', ctypes.c_uint32),
         ('rfuHostDevid', ctypes.c_uint32),
         ('rfuClientDevid', ctypes.c_uint32),
         ('rfuClientClnum', ctypes.c_uint32),
         ('rfuClientHostId', ctypes.c_uint32),
         ('rfuClientQcount', ctypes.c_uint32),
         ('rfuPeerValid', ctypes.c_uint32),
+        ('rfuHostClient0NetDevid', ctypes.c_uint32),
+        ('rfuHostClient0Ttl', ctypes.c_uint32),
+        ('rfuClientReqidHostId', ctypes.c_uint32),
+        ('rfuLinkPwrLast', ctypes.c_uint32),
+        ('rfuIsConnLast', ctypes.c_uint32),
+        ('rfuCompLast', ctypes.c_uint32),
+        ('rfuCntA', ctypes.c_uint32),
+        ('rfuCntB', ctypes.c_uint32),
+        ('rfuCntC', ctypes.c_uint32),
+        ('rfuCntD', ctypes.c_uint32),
+        ('rfuCntE', ctypes.c_uint32),
+        ('rfuCntF', ctypes.c_uint32),
+        ('rfuCntG', ctypes.c_uint32),
+        ('rfuCntH', ctypes.c_uint32),
+        ('rfuCntI', ctypes.c_uint32),
+        ('rfuCntJ', ctypes.c_uint32),
+        ('rfuEvSeq', ctypes.c_uint32),
+        ('rfuEvPack', ctypes.c_uint32 * 8),
         ('netFlags', ctypes.c_uint32),
         ('netSent', ctypes.c_uint32),
         ('netReceived', ctypes.c_uint32),
@@ -209,7 +223,13 @@ class VirtualLinkNode:
         """Returns the last shim diagnostic snapshot (dict) and validity."""
         d = ShimDiag()
         self.lib.simDiagCopy(self._state, ctypes.byref(d))
-        out = {name: int(getattr(d, name)) for name, _ in ShimDiag._fields_}
+        out = {}
+        for name, _ in ShimDiag._fields_:
+            v = getattr(d, name)
+            if isinstance(v, ctypes.Array):
+                out[name] = [int(x) for x in v]
+            else:
+                out[name] = int(v)
         out['valid'] = int(self.lib.simDiagValid(self._state))
         return out
 

@@ -574,6 +574,98 @@ static void advanceFrames(int frames)
 	}
 }
 
+static void testClientConnectRetry(void)
+{
+	setupGameState();
+	startAdapter();
+	u32 out[32]; int n, ok;
+	u32 cfg = (4u << 8) | 16u;
+	sendCommandEx(0x17, &cfg, 1, 0, out, &n, &ok);
+
+	// Fake host broadcast with device id 0x4321 from network node 7.
+	u8 bcast[36];
+	memset(bcast, 0, sizeof(bcast));
+	bcast[0] = 'R'; bcast[1] = 'F'; bcast[2] = 'U'; bcast[3] = '1';
+	bcast[10] = 0x43; bcast[11] = 0x21;
+	g_npkts = 0;
+	rfu_net_receive(bcast, sizeof(bcast), 7);
+	sendCommandEx(0x1c, NULL, 0, 0, out, &n, &ok); // BCRD_START
+	sendCommandEx(0x1d, NULL, 0, 0, out, &n, &ok); // BCRD_FETCH
+	CHECK(ok && n == 7 && out[0] == 0x4321u);
+
+	g_npkts = 0;
+	u32 server = 0x4321u;
+	sendCommandEx(0x1f, &server, 1, 0, out, &n, &ok); // CONNECT
+	CHECK(ok && g_npkts == 1);
+	if (g_npkts == 1)
+	{
+		CHECK(g_pkts[0].client == 7u && g_pkts[0].len == 16u);
+		u32 ptype, h;
+		memcpy(&ptype, g_pkts[0].data + 4, 4);
+		memcpy(&h, g_pkts[0].data + 8, 4);
+		CHECK(ptype == 0x01000000u); // CONNECT_REQ
+		CHECK(h == 0x21430000u);     // netorder32(0x4321)
+	}
+
+	// ISCONNECTED -> INPROGRESS; no retry before the retry interval.
+	g_npkts = 0;
+	sendCommandEx(0x20, NULL, 0, 0, out, &n, &ok);
+	CHECK(ok && n == 1 && out[0] == 0x01000000u);
+	CHECK(g_npkts == 0);
+
+	// After >= 0.125 s of shim ticks, ISCONNECTED retransmits CONNECT_REQ.
+	advanceFrames(8);
+	sendCommandEx(0x20, NULL, 0, 0, out, &n, &ok);
+	CHECK(ok && n == 1 && out[0] == 0x01000000u);
+	CHECK(g_npkts == 1);
+	if (g_npkts == 1)
+	{
+		CHECK(g_pkts[0].client == 7u && g_pkts[0].len == 16u);
+		u32 ptype, h;
+		memcpy(&ptype, g_pkts[0].data + 4, 4);
+		memcpy(&h, g_pkts[0].data + 8, 4);
+		CHECK(ptype == 0x01000000u);
+		CHECK(h == 0x21430000u);
+	}
+
+	// CONNECT_ACK from host node 7: assigned devid 0x5678 in slot 1.
+	u8 ack[16];
+	u32 ackw[4] = { 0x31554652u, 0x02000000u, 0, 0 }; // RFU1 / CONNECT_ACK
+	ackw[2] = __builtin_bswap32(0x00015678u);
+	memcpy(ack, ackw, 16);
+	g_npkts = 0;
+	rfu_net_receive(ack, 16, 7);
+	sendCommandEx(0x20, NULL, 0, 0, out, &n, &ok); // ISCONNECTED
+	CHECK(ok && n == 1 && out[0] == 0x00015678u);
+	sendCommandEx(0x21, NULL, 0, 0, out, &n, &ok); // CONCOMPL
+	CHECK(ok && n == 1 && out[0] == 0x00015678u);
+
+	// Unknown server id (peer cache empty): CONNECT falls back to a broadcast
+	// probe (dst 0xFFFF) and accepts the ACK from any host node.
+	setupGameState();
+	startAdapter();
+	sendCommandEx(0x17, &cfg, 1, 0, out, &n, &ok);
+	g_npkts = 0;
+	u32 unknown = 0x7777u;
+	sendCommandEx(0x1f, &unknown, 1, 0, out, &n, &ok); // CONNECT
+	CHECK(ok && g_npkts == 1);
+	if (g_npkts == 1)
+	{
+		CHECK(g_pkts[0].client == 0xFFFFu && g_pkts[0].len == 16u);
+		u32 ptype, h;
+		memcpy(&ptype, g_pkts[0].data + 4, 4);
+		memcpy(&h, g_pkts[0].data + 8, 4);
+		CHECK(ptype == 0x01000000u); // CONNECT_REQ
+		CHECK(h == 0x77770000u);     // netorder32(0x7777)
+	}
+	u32 ack2w[4] = { 0x31554652u, 0x02000000u, 0, 0 };
+	ack2w[2] = __builtin_bswap32(0x00005678u);
+	memcpy(ack, ack2w, 16);
+	rfu_net_receive(ack, 16, 9);
+	sendCommandEx(0x20, NULL, 0, 0, out, &n, &ok); // ISCONNECTED
+	CHECK(ok && n == 1 && out[0] == 0x00005678u);
+}
+
 static void testNetworkPeers(void)
 {
 	setupGameState();
@@ -601,6 +693,7 @@ static void testNetworkPeers(void)
 	g_npkts = 0;
 	rfu_net_receive(creq, 16, 5);
 	CHECK(g_npkts == 1);
+	u32 ack_h_raw = 0;
 	if (g_npkts == 1)
 	{
 		CHECK(g_pkts[0].client == 5u);
@@ -613,6 +706,21 @@ static void testNetworkPeers(void)
 		h = __builtin_bswap32(h);
 		CHECK((h & 0xFFFF0000u) == 0u); // slot 0
 		CHECK((h & 0xFFFFu) != 0u); // assigned devid
+		ack_h_raw = h;
+	}
+	// A retransmitted CONNECT_REQ from the same client must be answered with
+	// the same ACK (idempotent), not ignored.
+	g_npkts = 0;
+	rfu_net_receive(creq, 16, 5);
+	CHECK(g_npkts == 1);
+	if (g_npkts == 1)
+	{
+		u32 ptype, h;
+		CHECK(g_pkts[0].client == 5u && g_pkts[0].len == 16u);
+		memcpy(&ptype, g_pkts[0].data + 4, 4);
+		memcpy(&h, g_pkts[0].data + 8, 4);
+		CHECK(ptype == 0x02000000u);
+		CHECK(__builtin_bswap32(h) == ack_h_raw);
 	}
 	// HOST_ACCEPT should list the connected client.
 	sendCommandEx(0x1a, NULL, 0, 0, out, &n, &ok);
@@ -847,6 +955,7 @@ int main(void)
 	testAdapterIdleAndHost();
 	testWaitEvents();
 	testNetworkPeers();
+	testClientConnectRetry();
 	testAsyncSlaveTickInsideIsr();
 	testV2Table();
 	testV3Table();

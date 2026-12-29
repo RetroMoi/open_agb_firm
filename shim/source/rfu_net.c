@@ -38,6 +38,10 @@
 // Command-boundary polls drain the whole (16-entry) LinkRfu queue so a search
 // period without SIO accesses still sees every queued broadcast.
 #define RFU_NET_MAX_PER_CMD     16u
+// A trapped SIO access executed inside a game IRQ handler (LinkSPI async/SERIAL
+// ISR) must stay short: one link frame per trap at most. Further queued packets
+// are drained by subsequent traps (hosts trap continuously while serving).
+extern uint8_t shim_sio_trap_from_irq(void);
 // Diagnostic snapshot cadence when enabled by the ARM11 via LINK_CMD_INFO.
 // Ticks advance in traps (and slow IRQs only while WAITEVENT/WAITRESP), so
 // keep the cadence short enough to get snapshots during trap-heavy code.
@@ -63,8 +67,8 @@ typedef struct
 
 #define NET ((RfuNetState*)(SHIM_STATE_BASE + SHIM_NET_STATE_OFFSET))
 
-// Must fit between the state and the shim stack (see shim_config.h).
-typedef char rfu_net_state_fits[(SHIM_NET_STATE_OFFSET + sizeof(RfuNetState) <= SHIM_STATE_SIZE) ? 1 : -1];
+// Must fit between the RFU state and the diagnostics state (see shim_config.h).
+typedef char rfu_net_state_fits[(SHIM_NET_STATE_OFFSET + sizeof(RfuNetState) <= SHIM_DIAG_STATE_OFFSET) ? 1 : -1];
 typedef char shim_diag_fits[(sizeof(ShimDiag) <= LINK_MAX_PAYLOAD) ? 1 : -1];
 
 // Lazy handshake with the ARM11 side. Returns false when the channel is
@@ -179,7 +183,7 @@ void rfu_net_poll(void)
 	const u32 now = shim_get_ticks();
 	if((s32)(now - net->next_poll) < 0) return;
 	net->next_poll = now + RFU_NET_POLL_INTERVAL;
-	pollNetwork(net, now, RFU_NET_MAX_PER_POLL);
+	pollNetwork(net, now, shim_sio_trap_from_irq() ? 1u : RFU_NET_MAX_PER_POLL);
 }
 
 void rfu_net_poll_cmd(void)
@@ -187,7 +191,7 @@ void rfu_net_poll_cmd(void)
 	RfuNetState *const net = NET;
 	const u32 now = shim_get_ticks();
 	net->next_poll = now + RFU_NET_POLL_INTERVAL;
-	pollNetwork(net, now, RFU_NET_MAX_PER_CMD);
+	pollNetwork(net, now, shim_sio_trap_from_irq() ? 1u : RFU_NET_MAX_PER_CMD);
 }
 
 // Sends a ShimDiag snapshot to the ARM11 when diagnostics are enabled

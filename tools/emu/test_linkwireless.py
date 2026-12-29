@@ -34,8 +34,8 @@ def check(cond, msg):
 
 
 class LinkWirelessPair:
-    def __init__(self):
-        self.medium = VirtualMedium()
+    def __init__(self, medium=None):
+        self.medium = medium if medium is not None else VirtualMedium()
         self.n1 = VirtualLinkNode(1, self.medium)
         self.n2 = VirtualLinkNode(2, self.medium)
         self.host = DemoSession(rom_path=LINKWIRELESS_ROM, link=self.n1)
@@ -193,8 +193,48 @@ def test_linkwireless_demo():
     return p
 
 
+class DropScriptMedium(VirtualMedium):
+    """Direct medium that drops selected (sender node id, RFU1 packet type)
+    frames once, simulating IR packet loss during the handshake."""
+
+    def __init__(self, drops):
+        super().__init__()
+        self.drops = set(drops)
+
+    def transmit(self, frm, to, data):
+        if len(data) >= 8:
+            ptype = int.from_bytes(data[4:8], 'big')
+            key = (frm, ptype)
+            if key in self.drops:
+                self.drops.remove(key)
+                return True  # lost on the air
+        return super().transmit(frm, to, data)
+
+
+def test_linkwireless_handshake_loss():
+    # Drop the client's first CONNECT_REQ (ptype 1) and the host's first
+    # CONNECT_ACK (ptype 2). The client must retransmit CONNECT_REQ and the
+    # host must resend the same ACK for the duplicate request.
+    medium = DropScriptMedium({(2, 1), (1, 2)})
+    p = LinkWirelessPair(medium=medium)
+    p.full_connect()
+    check(not medium.drops, 'scripted drops not consumed: %r' % medium.drops)
+    p.check_no_errors()
+    for name, txt in (('host', p.htxt()), ('client', p.ctxt())):
+        check('(2 total)' in txt, '%s not connected after loss:\n%s' % (name, txt))
+    # Message exchange works after the recovered handshake.
+    p.tap(p.client, 'A', hold=1, rel=2)
+    check(p.wait(lambda: 'p1: 12' in p.htxt(), 40) is not None,
+          'client message lost after recovered handshake:\nH:\n%s\nC:\n%s' %
+          (p.htxt(), p.ctxt()))
+    p.run_both(30)
+    p.check_no_errors()
+    return p
+
+
 TESTS = [
     ('linkwireless_demo', test_linkwireless_demo),
+    ('linkwireless_handshake_loss', test_linkwireless_handshake_loss),
 ]
 
 

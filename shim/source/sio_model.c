@@ -41,7 +41,7 @@ typedef struct
 	u8  vcountValid;
 	u8  irqMode;       // 0 = nenhum, 1 = one-shot (IRQ de jogo), 2 = tick em voo
 	u8  forwardOnTick; // tick em voo deve ser encaminhado ao jogo
-	u8  pad[1];
+	u8  trapFromIrq;   // trap atual veio de modo IRQ (ISR do jogo)
 } SioState;
 
 #define SIO ((SioState*)SHIM_STATE_BASE)
@@ -158,6 +158,11 @@ void shim_sio_hw_set_siodata32(u32 val)
 u32 shim_get_ticks(void)
 {
 	return SIO->ticks;
+}
+
+u8 shim_sio_trap_from_irq(void)
+{
+	return SIO->trapFromIrq;
 }
 
 static u32 getSerialMode(u16 siocnt, u16 rcnt)
@@ -769,6 +774,7 @@ static bool findSiteV2(const ShimSiteV2 *const arr, const u32 count,
 void shim_sio_site(u32 imm, u32 *frame, u32 spsr)
 {
 	sioEnsureInit();
+	SIO->trapFromIrq = ((spsr & 0x1Fu) == 0x12u) ? 1u : 0u;
 	shim_sio_update_time();
 
 	SIO->lastTrapLr = frame[14];
