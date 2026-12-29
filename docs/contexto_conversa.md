@@ -84,8 +84,41 @@ Plano aprovado (W0..W6), detalhado na conversa de 29/12:
 - Firmware release rebuildado: 158.208 bytes, SHA‑256
   `32B58385209D01A9F2A9CF0F5930E3B28C7C2D1FCBBB3044C4971C39D91F5BB3`;
   `shim/shim.bin` inalterado (17.312 bytes, `A1A7B5…`), embutido em
-  `0x1FBFC` (corpo idêntico). Suíte completa do emulador rodando após o W0
-  (resultado registrado abaixo/commit).
+  `0x1FBFC` (corpo idêntico). Suíte completa do emulador verde (`EXIT=0`):
+  test_demo 6/6, test_wireless 5/5, linkwireless 2/2, linkwireless_ir 1/1,
+  **udp_wireless_pair + udp_wireless_three_nodes 2/2** (21,6 s + 40,2 s;
+  host tx 70/unicast 67/broadcast 3/rx_own 3; 3 nós host+2 clientes com
+  `Player #0 (3 total)`), shim_diag 1/1, perf_probe 2/2, hazards, irq_trap_lr.
+
+### Progresso W1 (29/12) — extrator NWM + loader de firmware Wi‑Fi
+
+- `tools/wifi/extract_nwm.py`: extrai os blobs Xtensa de um `.code` da NWM
+  descriptografado parseando o **large pool** documentado pelo GBATEK, nos
+  dois layouts conhecidos (`newer`: `0x524C00` em pool+0x14 / `0x3ED` em +4 /
+  DB dst `0x53FE18` / stubcode dst `0x527000`; `older`: `0x524C00` em
+  pool+0x18 / `0x3ED` em +0x48 / constantes em +0x0C/+0x18). Pares
+  (end,start) → offset no arquivo = endereço − 0x10000; valida tamanhos
+  exatos de `stubdata` (0x38), `stubcode` (0x316), `database` (0x1E8) e faixa
+  dos `main_type1/4/5` (>=0x400). Gera `stubdata.bin`, `stubcode.bin`,
+  `database.bin`, `main_typeN.bin` (presentes) + `manifest.txt` (hashes,
+  layout, offset do pool) em `--out`.
+- `tools/wifi/test_extract_nwm.py`: imagens sintéticas com ambos os layouts;
+  compara cada blob byte a byte + manifesto + rejeição de arquivo inválido.
+  PASS (`all NWM extractor tests passed`).
+- `include/arm11/wifi_fw.h` + `source/arm11/wifi_fw.c`: loader (FatFs) de
+  `sdmc:/3ds/open_agb_firm/wifi/{stubdata,stubcode,database,main_type1/4/5}.bin`
+  para buffers de heap (`WifiFw`); valida tamanhos (stubs/database exatos;
+  main 0x400..0x20000), libera tudo em erro com mensagem; `main_type4.bin` é
+  **obrigatório** (o patch BDIFF do database da NWM é relocável só para a
+  imagem type4; type1+esse database morre logo após `BMI_DONE`, conforme
+  GBATEK/3dbrew/AuroraOS); `wifiFwGetMain(0)` = type4. Ainda não chamado no
+  boot (entra no W4 quando `wirelessTransport=wifi` existir); compila no
+  release do ARM11 sem warnings.
+- Documentação de uso para o usuário: `tools/wifi/README.md` (dump do NWM
+  normal `00040130/00002D02` .code via GodMode9 → `extract_nwm.py` → copiar
+  `.bin` para `sdc:/3ds/open_agb_firm/wifi/`; blobs Nintendo NÃO vão para o
+  repositório). Testes host: `bash tools/wifi/run_tests.sh` roda extrator +
+  `test_rfu_udp.c` (PASS).
 
 ---
 
