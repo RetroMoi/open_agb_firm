@@ -26,6 +26,7 @@
 #include <string.h>
 #include "link_proto.h"
 #include "link_rfu.h"
+#include "shim_diag.h"
 #include "arm11/link_channel.h"
 
 #define MAX_NODES 4
@@ -243,6 +244,31 @@ int main(void)
 	// 5. Malformed RFU_SEND (length mismatch): BAD_CMD.
 	uint8_t bad[6] = {2, 0, 16, 1, 2, 3};
 	CHECK(masterTransfer(&ma, LINK_CMD_RFU_SEND, 7, bad, 6, out, &outLen, &status) == 0);
+	CHECK(status == LINK_STATUS_BAD_CMD);
+
+	// 5b. Diagnostic snapshots: INFO advertises the flag, SHIM_DIAG stores the
+	// payload on the ARM11 side and rejects a bad magic.
+	linkChannelSetInfoFlags(&g_nodes[0].ch, LINK_INFO_FLAG_SHIM_DIAG);
+	CHECK(masterTransfer(&ma, LINK_CMD_INFO, 1, NULL, 0, out, &outLen, &status) == 0);
+	CHECK(status == LINK_STATUS_OK && outLen == 8 && out[5] == LINK_INFO_FLAG_SHIM_DIAG);
+	ShimDiag sd;
+	memset(&sd, 0, sizeof(sd));
+	sd.magic = SHIM_DIAG_MAGIC;
+	sd.seq = 7;
+	sd.trapCount = 123;
+	sd.lastTrapLr = 0x08001234u;
+	CHECK(masterTransfer(&ma, LINK_CMD_SHIM_DIAG, 1, (const uint8_t*)&sd,
+	                     (uint8_t)sizeof(sd), out, &outLen, &status) == 0);
+	CHECK(status == LINK_STATUS_OK && outLen == 0);
+	CHECK(g_nodes[0].ch.diagValid == 1 && g_nodes[0].ch.diag.seq == 7 &&
+	      g_nodes[0].ch.diag.trapCount == 123 &&
+	      g_nodes[0].ch.diag.lastTrapLr == 0x08001234u);
+	sd.magic = 0;
+	CHECK(masterTransfer(&ma, LINK_CMD_SHIM_DIAG, 2, (const uint8_t*)&sd,
+	                     (uint8_t)sizeof(sd), out, &outLen, &status) == 0);
+	CHECK(status == LINK_STATUS_BAD_CMD && g_nodes[0].ch.diagValid == 0);
+	CHECK(masterTransfer(&ma, LINK_CMD_SHIM_DIAG, 3, (const uint8_t*)&sd, 4,
+	                     out, &outLen, &status) == 0);
 	CHECK(status == LINK_STATUS_BAD_CMD);
 
 	// 6. Queue overflow: 16 entries fit, 17th is dropped.

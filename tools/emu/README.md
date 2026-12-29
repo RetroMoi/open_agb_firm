@@ -218,9 +218,18 @@ probe no hardware; alternativa: reduzir/realocar a área do shim.
   corrompidos por colisão recuperados pelo RFU, `dropped=0`, `send_err=0`,
   `tx_queue_overflow=0`, `i2c_errors=0`; `tx_frames`/`rx_delivered` provam que
   o tráfego passou pelo SLIP/CRC/FIFO/IRQ do `rfu_ir.c`.
+- `test_shim_diag.py` — valida o caminho de diagnóstico do firmware
+  (`irDebugLog=true`): `VirtualLinkNode.set_info_flags(LINK_INFO_FLAG_SHIM_DIAG)`
+  anuncia o flag na resposta `LINK_CMD_INFO`; o shim passa a enviar snapshots
+  `LINK_CMD_SHIM_DIAG` em contexto de trap a cada ~0,5 s; o node guarda o
+  último `ShimDiag` e `node.diag()` devolve os campos (trap/último LR/SPSR,
+  SIO, RFU comstate/fila, rede/Link7). O teste completo host+cliente verifica
+  snapshot válido e `seq` avançando no host, e que o cliente sem flag não
+  envia nada.
 - `tools/link_test/rfu_link_test.c` (`make test-rfu`): teste host puro dos
   comandos RFU no `LinkChannel`/`LinkRfu` (unicast, broadcast, retry cache,
-  erros, overflow de fila).
+  erros, overflow de fila, flag `LINK_INFO_FLAG_SHIM_DIAG` e armazenamento de
+  `LINK_CMD_SHIM_DIAG` com validação de magic/tamanho).
 - `tools/link_test/ir_link_test.c` (`make test-ir`): teste host do
   `rfu_ir.c` com dois SC16IS750 simulados (115200 bps, IRQ, FIFOs, reset por
   software): valida registradores de init, reset, escape SLIP (`0x7E`/`0x7D`),

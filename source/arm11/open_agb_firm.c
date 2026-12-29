@@ -37,6 +37,7 @@
 #include "arm11/oaf_video.h"
 #include "arm11/oaf_link.h"
 #include "arm11/drivers/lgy11.h"
+#include "arm11/drivers/performance_monitor.h"
 #include "drivers/pxi.h"
 #include "ipc_handler.h"
 #include "kernel.h"
@@ -158,12 +159,23 @@ static u32 setupRfuShim(const u32 *const rom, const u32 size)
 	return 0;
 }
 
+// Shim boot diagnostics (written to boot_debug.txt when irDebugLog=true).
+typedef struct
+{
+	u32 romSize;
+	u32 source;      // 0 = none, 1 = OAFLRFU1 descriptor, 2 = C scanner, 3 = OAFLSWH1 hook.
+	u32 handler;
+	u32 scanCycles;
+	u32 count, dropped, pendingHits, cap, retried;
+	u32 v3, thumbCls, armCls, mallocFail;
+} ShimBootDiag;
+
 // Generic path (wirelessShim=true): runs the C SIO scanner on the loaded ROM,
-// copies the shim blob to the cave, builds a v2 site table (sorted by address,
-// looked up via LR) at SHIM_SITE_TABLE_BASE, patches every site to SWI 0x80
-// (Thumb 0xDF80 / ARM (cond|0x0F800000)) and returns the handler address.
+// copies the shim blob to the cave, builds a v3 (class-indexed) site table with
+// a v2 (address-keyed) fallback at SHIM_SITE_TABLE_BASE, patches every site to
+// SWI and returns the handler address. Diagnostics go into *diag.
 #define SHIM_GENERIC_MAX_SITES 4096u
-static u32 setupRfuShimScanned(const u8 *const rom, const u32 size)
+static u32 setupRfuShimScanned(const u8 *const rom, const u32 size, ShimBootDiag *const diag)
 {
 	if(size > (SHIM_CAVE_BASE - 0x08000000u)) return 0; // Cave must be free (ROM <= 16 MiB).
 	if(SHIM_BLOB_SIZE > SHIM_BLOB_MAX || g_shimBlob[0] != 0x4Fu ||
@@ -179,22 +191,31 @@ static u32 setupRfuShimScanned(const u8 *const rom, const u32 size)
 	// with a 2048-site buffer (57 KiB, enough for the reference ROMs) and
 	// retry with the full capacity only if a ROM really has more SIO sites.
 	u32 cap = maxSites < 2048u ? maxSites : 2048u;
+	diag->cap = cap;
 	SioSite *sites = (SioSite*)malloc(cap * sizeof(SioSite));
-	if(sites == NULL) return 0;
+	if(sites == NULL) { diag->mallocFail = 1u; return 0; }
 	SioScanList list = { sites, cap, 0u, 0u, 0u };
 	sioScanRom(rom, size, 0x08000000u, &list);
+	diag->count = list.count;
+	diag->dropped = list.dropped;
+	diag->pendingHits = list.pendingHits;
 	if(list.dropped != 0u && cap < maxSites)
 	{
 		free(sites);
 		cap = maxSites;
+		diag->retried = 1u;
+		diag->cap = cap;
 		sites = (SioSite*)malloc(cap * sizeof(SioSite));
-		if(sites == NULL) return 0;
+		if(sites == NULL) { diag->mallocFail = 2u; return 0; }
 		list.sites = sites;
 		list.capacity = cap;
 		list.count = 0u;
 		list.dropped = 0u;
 		list.pendingHits = 0u;
 		sioScanRom(rom, size, 0x08000000u, &list);
+		diag->count = list.count;
+		diag->dropped = list.dropped;
+		diag->pendingHits = list.pendingHits;
 	}
 
 	u32 handler = 0u;
@@ -241,6 +262,9 @@ static u32 setupRfuShimScanned(const u8 *const rom, const u32 size)
 			}
 		}
 
+		diag->v3 = v3ok ? 1u : 0u;
+		diag->thumbCls = countThumb;
+		diag->armCls = countArm;
 		if(v3ok)
 		{
 			for(u32 i = 0; i < list.count; i++)
@@ -284,6 +308,8 @@ static u32 setupRfuShimScanned(const u8 *const rom, const u32 size)
 				if(sites[i].mode == SIO_SCAN_MODE_THUMB) countT++;
 				else                                     countA++;
 			}
+			diag->thumbCls = countT;
+			diag->armCls = countA;
 			if(countT <= maxByCave && countA <= maxByCave &&
 			   (u64)(countT + countA) * sizeof(ShimSiteV2) + sizeof(ShimSiteTableHeader) <= tableBytesAvail)
 			{
@@ -526,6 +552,8 @@ Result oafParseConfigEarly(void)
 	return res;
 }
 
+static void writeBootDebugLog(const ShimBootDiag *const bd);
+
 Result oafInitAndRun(void)
 {
 	Result res;
@@ -575,13 +603,30 @@ Result oafInitAndRun(void)
 
 			// Probe 4: shim RFU (descritor OAFLRFU1 + tabela de sites) ou probe 3
 			// (descritor OAFLSWH1). Com wirelessShim=true, qualquer ROM e'
-			// varrida pelo scanner C (tabela v2 por endereco). O hook SWI via
-			// PXI e' instalado apos o switchMode.
+			// varrida pelo scanner C (tabela v3/v2). O hook SWI via PXI e'
+			// instalado apos o switchMode.
+			ShimBootDiag bootDiag;
+			memset(&bootDiag, 0, sizeof(bootDiag));
+			bootDiag.romSize = romSize;
+			const u32 pmnc = __getPmnc();
+			__setPmnc(PM_CCNT_RST | PM_CCNT_NODIV | PM_EN);
+			const u32 scanStart = __getCcnt();
 			u32 swiHookAddr = setupRfuShim((const u32*)LGY_ROM_LOC, romSize);
+			if(swiHookAddr != 0u) bootDiag.source = 1u;
 			if(swiHookAddr == 0u && g_oafConfig.wirelessShim)
-				swiHookAddr = setupRfuShimScanned((const u8*)LGY_ROM_LOC, romSize);
+			{
+				swiHookAddr = setupRfuShimScanned((const u8*)LGY_ROM_LOC, romSize, &bootDiag);
+				if(swiHookAddr != 0u) bootDiag.source = 2u;
+			}
 			if(swiHookAddr == 0u)
+			{
 				swiHookAddr = findSwiHookHandler((const u32*)LGY_ROM_LOC, romSize);
+				if(swiHookAddr != 0u) bootDiag.source = 3u;
+			}
+			bootDiag.scanCycles = __getCcnt() - scanStart;
+			__setPmnc(pmnc);
+			bootDiag.handler = swiHookAddr;
+			if(g_oafConfig.irDebugLog) writeBootDebugLog(&bootDiag);
 
 			// Set audio output and volume.
 			CODEC_setAudioOutput(g_oafConfig.audioOut);
@@ -603,7 +648,7 @@ Result oafInitAndRun(void)
 				for(unsigned i = 0; i < 10; i++)
 					if(maps[i] != 0) overrides |= 1u<<i;
 				LGY11_selectInput(overrides);
-				if(g_oafConfig.linkChannel) OAF_linkInit(overrides);
+				if(g_oafConfig.linkChannel) OAF_linkInit(overrides, g_oafConfig.irDebugLog);
 
 				// Sync LgyCap start with LCD VBlank.
 				GFX_waitForVBlank0();
@@ -624,17 +669,41 @@ Result oafInitAndRun(void)
 	return res;
 }
 
+static void writeBootDebugLog(const ShimBootDiag *const bd)
+{
+	char buf[512];
+	memset(buf, ' ', sizeof(buf)); // avoid stale tail (fsQuickWrite doesn't truncate)
+	// CPU_FREQ = 268111856 Hz (see arm11/drivers/timer.h, TIMER_BASE_FREQ * 2).
+	const u32 scanMs = bd->scanCycles / 268112u;
+	const u32 n = ee_snprintf(buf, sizeof(buf),
+		"boot rom=%u wirelessShim=%u linkChannel=%u irDebugLog=%u colorProfile=%u\n"
+		"shim source=%u handler=%08X scanCycles=%u scanMs=%u\n"
+		"scan count=%u dropped=%u pendingHits=%u cap=%u retried=%u v3=%u thumbCls=%u armCls=%u mallocFail=%u\n",
+		(unsigned)bd->romSize, (unsigned)g_oafConfig.wirelessShim,
+		(unsigned)g_oafConfig.linkChannel, (unsigned)g_oafConfig.irDebugLog,
+		(unsigned)(g_oafConfig.linkChannel ? 0u : g_oafConfig.colorProfile),
+		(unsigned)bd->source, (unsigned)bd->handler, (unsigned)bd->scanCycles, (unsigned)scanMs,
+		(unsigned)bd->count, (unsigned)bd->dropped, (unsigned)bd->pendingHits,
+		(unsigned)bd->cap, (unsigned)bd->retried, (unsigned)bd->v3,
+		(unsigned)bd->thumbCls, (unsigned)bd->armCls, (unsigned)bd->mallocFail);
+	if(n < sizeof(buf)) buf[n] = '\n'; // replace NUL; rest stays spaces
+	fsQuickWrite("boot_debug.txt", buf, sizeof(buf));
+}
+
 static void writeIrDebugLog(const u32 frame)
 {
 	OafLinkDiag d;
 	OAF_linkGetDiag(&d);
-	char buf[768];
+	char buf[1280]; // worst-case width of all diagnostic lines
 	memset(buf, ' ', sizeof(buf)); // avoid stale tail (fsQuickWrite doesn't truncate)
 	const u32 n = ee_snprintf(buf, sizeof(buf),
 		"frame=%u core1=%u link.frames=%u crc=%u to=%u ab=%u gl=%u st=%u act=%u cmd=%02X pos=%u out=%04X\n"
 		"rfu.id=%u sent=%u sendErr=%u recv=%u drop=%u q=%u\n"
 		"ir.ready=%u txAct=%u txFrames=%u txDrop=%u txBytes=%u txQOvf=%u txQ=%u txLen=%u txPos=%u\n"
-		"ir.rxBytes=%u rxDel=%u badF=%u badCrc=%u i2cErr=%u irq=%u\n",
+		"ir.rxBytes=%u rxDel=%u badF=%u badCrc=%u i2cErr=%u irq=%u\n"
+		"shim.v=%u seq=%u traps=%u ticks=%u lr=%08X spsr=%08X imm=%02X siocnt=%04X rcnt=%04X\n"
+		"shim.rfu com=%u st=%u cmd=%02X plen=%u cnt=%u to=%u rto=%u poll=%u host=%04X cli=%04X/%u hid=%04X qc=%u peers=%u\n"
+		"shim.net fl=%u sent=%u recv=%u sErr=%u pErr=%u lseq=%u lret=%u lre=%u now=%u retry=%u next=%u dSent=%u\n",
 		(unsigned)frame, (unsigned)d.core1Loops,
 		(unsigned)d.linkFrames, (unsigned)d.linkCrcErrors, (unsigned)d.linkTimeouts,
 		(unsigned)d.linkAborts, (unsigned)d.linkGlitches,
@@ -647,7 +716,27 @@ static void writeIrDebugLog(const u32 frame)
 		(unsigned)d.irTxQueueOverflow, (unsigned)d.irTxQueueCount,
 		(unsigned)d.irTxLen, (unsigned)d.irTxPos,
 		(unsigned)d.irRxBytes, (unsigned)d.irRxDelivered, (unsigned)d.irRxBadFrame,
-		(unsigned)d.irRxBadCrc, (unsigned)d.irI2cErrors, (unsigned)d.irIrqCount);
+		(unsigned)d.irRxBadCrc, (unsigned)d.irI2cErrors, (unsigned)d.irIrqCount,
+		(unsigned)d.shimDiagValid, (unsigned)d.shimDiag.seq,
+		(unsigned)d.shimDiag.trapCount, (unsigned)d.shimDiag.ticks,
+		(unsigned)d.shimDiag.lastTrapLr, (unsigned)d.shimDiag.lastTrapSpsr,
+		(unsigned)d.shimDiag.lastTrapImm & 0xFFu,
+		(unsigned)d.shimDiag.siocnt & 0xFFFFu, (unsigned)d.shimDiag.rcnt & 0xFFFFu,
+		(unsigned)d.shimDiag.rfuComstate, (unsigned)d.shimDiag.rfuState,
+		(unsigned)d.shimDiag.rfuCmd & 0xFFu, (unsigned)d.shimDiag.rfuPlen & 0xFFu,
+		(unsigned)d.shimDiag.rfuCnt, (unsigned)d.shimDiag.rfuTimeoutCycles,
+		(unsigned)d.shimDiag.rfuRespTimeout, (unsigned)d.shimDiag.rfuPollCycles,
+		(unsigned)d.shimDiag.rfuHostDevid & 0xFFFFu,
+		(unsigned)d.shimDiag.rfuClientDevid & 0xFFFFu,
+		(unsigned)d.shimDiag.rfuClientClnum & 0xFFFFu,
+		(unsigned)d.shimDiag.rfuClientHostId & 0xFFFFu,
+		(unsigned)d.shimDiag.rfuClientQcount, (unsigned)d.shimDiag.rfuPeerValid,
+		(unsigned)d.shimDiag.netFlags, (unsigned)d.shimDiag.netSent,
+		(unsigned)d.shimDiag.netReceived, (unsigned)d.shimDiag.netSendErrors,
+		(unsigned)d.shimDiag.netPollErrors, (unsigned)d.shimDiag.netLinkSeq,
+		(unsigned)d.shimDiag.netLinkRetries, (unsigned)d.shimDiag.netLinkReReads,
+		(unsigned)d.shimDiag.netNowTicks, (unsigned)d.shimDiag.netRetryAfter,
+		(unsigned)d.shimDiag.netNextPoll, (unsigned)d.shimDiag.diagSent);
 	if(n < sizeof(buf)) buf[n] = '\n'; // replace NUL; rest stays spaces
 	fsQuickWrite("ir_debug.txt", buf, sizeof(buf));
 }

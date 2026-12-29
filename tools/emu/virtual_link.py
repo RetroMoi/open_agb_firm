@@ -55,8 +55,57 @@ def _load_lib():
         lib.simIrStats.restype = None
         lib.simIrNowUs.argtypes = []
         lib.simIrNowUs.restype = ctypes.c_uint32
+        lib.simSetInfoFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint8]
+        lib.simSetInfoFlags.restype = None
+        lib.simDiagValid.argtypes = [ctypes.c_void_p]
+        lib.simDiagValid.restype = ctypes.c_uint32
+        lib.simDiagCopy.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.simDiagCopy.restype = None
         _lib = lib
     return _lib
+
+
+class ShimDiag(ctypes.Structure):
+    """Mirror of include/shim_diag.h ShimDiag (37 x uint32)."""
+    _fields_ = [
+        ('magic', ctypes.c_uint32),
+        ('seq', ctypes.c_uint32),
+        ('trapCount', ctypes.c_uint32),
+        ('ticks', ctypes.c_uint32),
+        ('lastTrapLr', ctypes.c_uint32),
+        ('lastTrapSpsr', ctypes.c_uint32),
+        ('lastTrapImm', ctypes.c_uint32),
+        ('siocnt', ctypes.c_uint32),
+        ('rcnt', ctypes.c_uint32),
+        ('siodata32', ctypes.c_uint32),
+        ('sioFlags', ctypes.c_uint32),
+        ('rfuComstate', ctypes.c_uint32),
+        ('rfuState', ctypes.c_uint32),
+        ('rfuCmd', ctypes.c_uint32),
+        ('rfuPlen', ctypes.c_uint32),
+        ('rfuCnt', ctypes.c_uint32),
+        ('rfuTimeoutCycles', ctypes.c_uint32),
+        ('rfuRespTimeout', ctypes.c_uint32),
+        ('rfuPollCycles', ctypes.c_uint32),
+        ('rfuHostDevid', ctypes.c_uint32),
+        ('rfuClientDevid', ctypes.c_uint32),
+        ('rfuClientClnum', ctypes.c_uint32),
+        ('rfuClientHostId', ctypes.c_uint32),
+        ('rfuClientQcount', ctypes.c_uint32),
+        ('rfuPeerValid', ctypes.c_uint32),
+        ('netFlags', ctypes.c_uint32),
+        ('netSent', ctypes.c_uint32),
+        ('netReceived', ctypes.c_uint32),
+        ('netSendErrors', ctypes.c_uint32),
+        ('netPollErrors', ctypes.c_uint32),
+        ('netLinkSeq', ctypes.c_uint32),
+        ('netLinkRetries', ctypes.c_uint32),
+        ('netLinkReReads', ctypes.c_uint32),
+        ('netNowTicks', ctypes.c_uint32),
+        ('netRetryAfter', ctypes.c_uint32),
+        ('netNextPoll', ctypes.c_uint32),
+        ('diagSent', ctypes.c_uint32),
+    ]
 
 
 class VirtualIrMedium:
@@ -150,6 +199,19 @@ class VirtualLinkNode:
 
     def tick(self, now, wire):
         self._update(wire, now)
+
+    # Diagnostics -------------------------------------------------------
+    def set_info_flags(self, flags):
+        """Sets the LINK_INFO response flags (e.g. SHIM_DIAG=1)."""
+        self.lib.simSetInfoFlags(self._state, flags)
+
+    def diag(self):
+        """Returns the last shim diagnostic snapshot (dict) and validity."""
+        d = ShimDiag()
+        self.lib.simDiagCopy(self._state, ctypes.byref(d))
+        out = {name: int(getattr(d, name)) for name, _ in ShimDiag._fields_}
+        out['valid'] = int(self.lib.simDiagValid(self._state))
+        return out
 
     # Medium callback ---------------------------------------------------
     def push(self, src, data):

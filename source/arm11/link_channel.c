@@ -82,7 +82,22 @@ static void handleRequest(LinkChannel *const ch)
 			memcpy(payload, LINK_INFO_MAGIC, 4);
 			payload[4] = LINK_PROTO_VERSION;
 			memset(&payload[5], 0, 3);
+			payload[5] = ch->infoFlags;
 			outLen = 8;
+			break;
+		case LINK_CMD_SHIM_DIAG:
+			if(len != sizeof(ShimDiag))
+				status = LINK_STATUS_BAD_CMD;
+			else
+			{
+				memcpy(&ch->diag, &rx[3], sizeof(ShimDiag));
+				if(ch->diag.magic != SHIM_DIAG_MAGIC)
+				{
+					ch->diagValid = 0;
+					status = LINK_STATUS_BAD_CMD;
+				}
+				else ch->diagValid = 1;
+			}
 			break;
 		case LINK_CMD_ECHO:
 			memcpy(payload, &rx[3], len);
@@ -137,6 +152,11 @@ void linkChannelInit(LinkChannel *const ch, const uint32_t timeout, LinkRfu *con
 	memset(ch, 0, sizeof(*ch));
 	ch->timeout = timeout;
 	ch->rfu     = rfu;
+}
+
+void linkChannelSetInfoFlags(LinkChannel *const ch, const uint8_t flags)
+{
+	ch->infoFlags = flags;
 }
 
 bool linkChannelStep(LinkChannel *const ch, uint16_t in, const uint32_t now)

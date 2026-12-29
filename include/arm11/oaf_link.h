@@ -20,6 +20,7 @@
 
 #include "types.h"
 #include "link_rfu.h"
+#include "shim_diag.h"
 
 
 #ifdef __cplusplus
@@ -34,8 +35,10 @@ extern "C"
  * @brief      Starts the channel. From here on only core 1 touches the GBA key overrides.
  *
  * @param[in]  inputSelect  The keys to override outside of link frames.
+ * @param[in]  diagEnabled  Advertise LINK_INFO_FLAG_SHIM_DIAG so the shim
+ *                          pushes periodic diagnostic snapshots.
  */
-void OAF_linkInit(const u16 inputSelect);
+void OAF_linkInit(const u16 inputSelect, const bool diagEnabled);
 
 /**
  * @brief      Sets the pressed keys. Replaces LGY11_setInputState() while the channel runs.
@@ -66,6 +69,8 @@ typedef struct
 	u32 irTxQueueOverflow, irTxQueueCount, irTxLen, irTxPos;
 	u32 irRxBytes, irRxDelivered, irRxBadFrame, irRxBadCrc;
 	u32 irI2cErrors, irIrqCount;
+	u32 shimDiagValid;
+	ShimDiag shimDiag;
 } OafLinkDiag;
 
 void OAF_linkGetDiag(OafLinkDiag *out);

@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include "link_proto.h"
 #include "link_rfu.h"
+#include "shim_diag.h"
 
 
 #ifdef __cplusplus
@@ -57,6 +58,9 @@ typedef struct
 	uint32_t timeout;
 	LinkStats stats;
 	LinkRfu *rfu;      // RFU packet relay for LINK_CMD_RFU_SEND/POLL (may be NULL).
+	uint8_t infoFlags; // Flags advertised in the LINK_CMD_INFO response.
+	uint8_t diagValid;
+	ShimDiag diag;     // Last LINK_CMD_SHIM_DIAG snapshot (valid if diagValid).
 	uint8_t rx[3 + LINK_MAX_PAYLOAD + 2];
 	uint8_t tx[2 + LINK_MAX_PAYLOAD + 2];
 } LinkChannel;
@@ -64,6 +68,7 @@ typedef struct
 
 
 void linkChannelInit(LinkChannel *const ch, const uint32_t timeout, LinkRfu *const rfu);
+void linkChannelSetInfoFlags(LinkChannel *const ch, const uint8_t flags);
 
 /**
  * @brief      Runs the state machine. Call this as often as possible.

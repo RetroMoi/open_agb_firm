@@ -152,6 +152,7 @@ typedef struct
 	{
 		u16 devid;
 		u8  tx_ttl;
+		u8  bcast_pending; // Broadcast announcement deferred to trap context.
 		u32 bdata[6];
 		RfuHostClient clients[4];
 	} host;
@@ -320,6 +321,28 @@ static void rfu_net_send_data(u16 client_id, u32 ptype, u32 h, const u32 *pload,
 bool rfu_is_waiting(void)
 {
 	return rfu_comstate == RFU_COMSTATE_WAITEVENT || rfu_comstate == RFU_COMSTATE_WAITRESP;
+}
+
+void rfu_get_diag(ShimDiag *const d)
+{
+	u32 i, peers = 0;
+	for (i = 0; i < MAX_RFU_PEERS; i++)
+		if (rfu_peer_bcst[i].valid)
+			peers++;
+	d->rfuComstate = rfu_comstate;
+	d->rfuState = rfu_state;
+	d->rfuCmd = rfu_cmd;
+	d->rfuPlen = rfu_plen;
+	d->rfuCnt = rfu_cnt;
+	d->rfuTimeoutCycles = rfu_timeout_cycles;
+	d->rfuRespTimeout = rfu_resp_timeout;
+	d->rfuPollCycles = rfu_poll_cycles;
+	d->rfuHostDevid = rfu_host.devid;
+	d->rfuClientDevid = rfu_client.devid;
+	d->rfuClientClnum = rfu_client.clnum;
+	d->rfuClientHostId = rfu_client.host_id;
+	d->rfuClientQcount = rfu_client.qcount;
+	d->rfuPeerValid = peers;
 }
 
 void rfu_reset(void)
@@ -790,7 +813,10 @@ void rfu_frame_update(void)
 			if (rfu_host.tx_ttl++ >= BCST_ANNOUNCE_VB)
 			{
 				rfu_host.tx_ttl = 0;
-				rfu_net_send_bcast(NET_RFU_BROADCAST, rfu_host.devid, rfu_host.bdata);
+				// rfu_frame_update() also runs from the common IRQ handler;
+				// never block on the KEYCNT link there. The announcement is
+				// queued and sent from the next trap context instead.
+				rfu_host.bcast_pending = 1;
 			}
 		}
 
@@ -837,6 +863,17 @@ static void rfu_drop_peer(int client_id)
 void rfu_net_disconnect(int client_id)
 {
 	rfu_drop_peer(client_id);
+}
+
+// Trap-context only: send a host broadcast announcement queued by
+// rfu_frame_update() while running inside an IRQ.
+void rfu_flush_deferred(void)
+{
+	if (!rfu_host.bcast_pending)
+		return;
+	rfu_host.bcast_pending = 0;
+	if (rfu_state == RFU_STATE_HOST && rfu_comstate != RFU_COMSTATE_RESET)
+		rfu_net_send_bcast(NET_RFU_BROADCAST, rfu_host.devid, rfu_host.bdata);
 }
 
 static void rfu_receive(const u8 *buf8, unsigned len, u16 client_id)
@@ -1009,11 +1046,12 @@ int rfu_update(u32 cycles)
 	{
 		rfu_poll_cycles += cycles;
 		if (rfu_poll_cycles >= RFU_POLL_CYCLES)
-		{
 			rfu_poll_cycles = 0;
-			rfu_net_poll();
-		}
 
+		// Network polling is deliberately NOT done here: rfu_update() also
+		// runs from the common IRQ handler (shim_sio_update_time), where a
+		// blocking link7Transfer would delay VBlank/Timer IRQs. Traps call
+		// rfu_net_poll() from sioPostAccess(true) with its own 2 ms throttle.
 		rfu_timeout_cycles -= MIN(cycles, rfu_timeout_cycles);
 		rfu_resp_timeout   -= MIN(cycles, rfu_resp_timeout);
 		rfu_late_cycles    -= MIN(cycles, rfu_late_cycles);

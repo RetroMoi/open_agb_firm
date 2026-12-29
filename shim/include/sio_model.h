@@ -8,6 +8,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "shim_diag.h"
 
 // Emulates one trapped original instruction.
 //   imm:   SWI 8-bit trap number (0x80..0xFF); index = imm & 0x7F.
@@ -26,3 +27,6 @@ uint32_t shim_get_ticks(void);
 // IRQ hook entry: returns 0 to forward to the BIOS IRQ dispatcher (0x128) or
 // 1 when the IRQ was consumed internally (periodic tick).
 uint32_t shim_sio_irq_handler(void);
+
+// Fills the SIO part of a diagnostic snapshot (used by rfu_net.c).
+void shim_sio_get_diag(ShimDiag *d);

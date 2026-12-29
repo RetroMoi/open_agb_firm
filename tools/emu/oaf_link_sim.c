@@ -371,6 +371,21 @@ uint32_t simRecv(const SimLink *const s)     { return s->rfu.stats.received; }
 uint32_t simDropped(const SimLink *const s)  { return s->rfu.stats.dropped; }
 uint32_t simSendErr(const SimLink *const s)  { return s->rfu.stats.sendErrors; }
 
+void simSetInfoFlags(SimLink *const s, const uint8_t flags)
+{
+	linkChannelSetInfoFlags(&s->ch, flags);
+}
+
+uint32_t simDiagValid(const SimLink *const s)
+{
+	return s->ch.diagValid ? 1u : 0u;
+}
+
+void simDiagCopy(const SimLink *const s, void *const out)
+{
+	memcpy(out, &s->ch.diag, sizeof(ShimDiag));
+}
+
 // out[0..11]: txFramesSent, txFramesDropped, txBytes, txQueueOverflow,
 //             rxBytes, rxDelivered, rxBadFrame, rxBadCrc, i2cErrors, irqCount,
 //             irTxCount, irRxCount

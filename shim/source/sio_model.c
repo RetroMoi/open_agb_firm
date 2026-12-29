@@ -35,6 +35,9 @@ typedef struct
 	u16 lastVCount;
 	u32 ticks;
 	u32 trapCount;
+	u32 lastTrapLr;    // LR_svc of the last trap (instruction addr + 2/4)
+	u32 lastTrapSpsr;  // Caller CPSR at the last trap
+	u32 lastTrapImm;   // SWI imm8 of the last trap
 	u8  vcountValid;
 	u8  irqMode;       // 0 = nenhum, 1 = one-shot (IRQ de jogo), 2 = tick em voo
 	u8  forwardOnTick; // tick em voo deve ser encaminhado ao jogo
@@ -77,6 +80,10 @@ __attribute__((weak)) void rfu_net_poll(void)
 {
 }
 __attribute__((weak)) void rfu_net_poll_cmd(void)
+{
+}
+
+__attribute__((weak)) void rfu_net_diag_tick(void)
 {
 }
 
@@ -165,7 +172,7 @@ static u32 getSerialMode(u16 siocnt, u16 rcnt)
 }
 
 void shim_sio_update_time(void);
-static void sioPostAccess(void);
+static void sioPostAccess(bool allowNet);
 
 static void realSioArm(u16 cfg)
 {
@@ -250,7 +257,7 @@ u32 shim_sio_irq_handler(void)
 		}
 		REG_IF_R = 0x0080u; // clear the tick IF7 (write 1 to clear)
 		shim_sio_update_time();
-		sioPostAccess();
+		sioPostAccess(false); // common IRQ context: no blocking link7Transfer
 		updateTickState();
 		return 1u; // swallow
 	}
@@ -303,10 +310,20 @@ void shim_sio_update_time(void)
 	if (rfu_update(cycles)) requestGameIrq();
 }
 
-static void sioPostAccess(void)
+static void sioPostAccess(const bool allowNet)
 {
-	if (rfu_update(0)) requestGameIrq();
-	rfu_net_poll();
+	if (allowNet)
+	{
+		rfu_flush_deferred();
+		if (rfu_update(0)) requestGameIrq();
+		rfu_net_poll();
+	}
+	else
+	{
+		// IRQ context: keep the RFU timers alive but defer every network
+		// operation to the next trap (see rfu_frame_update/rfu_update).
+		if (rfu_update(0)) requestGameIrq();
+	}
 	updateTickState();
 }
 
@@ -754,6 +771,10 @@ void shim_sio_site(u32 imm, u32 *frame, u32 spsr)
 	sioEnsureInit();
 	shim_sio_update_time();
 
+	SIO->lastTrapLr = frame[14];
+	SIO->lastTrapSpsr = spsr;
+	SIO->lastTrapImm = imm;
+
 	const u32 idx = imm & 0x7Fu;
 	const bool thumb = (spsr & 0x20u) != 0;
 	const u8 *const tblBase = (const u8*)SHIM_SITE_TABLE_BASE;
@@ -825,5 +846,22 @@ void shim_sio_site(u32 imm, u32 *frame, u32 spsr)
 	}
 
 	SIO->trapCount++;
-	sioPostAccess();
+	sioPostAccess(true);
+	rfu_net_diag_tick();
+}
+
+void shim_sio_get_diag(ShimDiag *const d)
+{
+	d->trapCount = SIO->trapCount;
+	d->ticks = SIO->ticks;
+	d->lastTrapLr = SIO->lastTrapLr;
+	d->lastTrapSpsr = SIO->lastTrapSpsr;
+	d->lastTrapImm = SIO->lastTrapImm;
+	d->siocnt = SIO->siocnt;
+	d->rcnt = SIO->rcnt;
+	d->siodata32 = SIO->siodata32;
+	d->sioFlags = (SIO->vcountValid ? SHIM_DIAG_SIO_VCOUNT_VALID : 0u) |
+	              ((u32)SIO->irqMode << SHIM_DIAG_SIO_SHIFT_IRQ) |
+	              (SIO->forwardOnTick ? SHIM_DIAG_SIO_FORWARD_TICK : 0u) |
+	              ((u32)(SIO->lastVCount & 0xFFu) << SHIM_DIAG_SIO_SHIFT_VCOUNT);
 }

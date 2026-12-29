@@ -5,7 +5,7 @@
 > **LER este arquivo novamente** antes de continuar. Manter o idioma da conversa:
 > português (Brasil).
 
-Última atualização: 2026-12-28
+Última atualização: 2026-12-29
 
 ---
 
@@ -634,6 +634,70 @@ Consequências práticas (seguir sempre):
         handler `09F00020`, `blobSize=14164`, corpo idêntico ao `shim.bin`).
         Suíte completa passando (`shim` host, `link_test` rfu/ir, emulador
         `6/6`, `5/5`, `1/1`, IR `1/1`, ARM7TDMI hazards).
+      - **29/12 — benchmark do scanner C (host)**: com o commit `ebb868c`
+        (`scan_c_host` + `scan_sio.c`, `-O2`): Emerald (U) 16 MiB =
+        **0,46 s**, `count=136`, `dropped=0`, `pendingHits=85142`; FireRed
+        (U) V1.1 = **0,35 s**, `count=135`, `dropped=0`; LinkWireless_demo =
+        0,00 s, `count=1205`. Saída idêntica à versão anterior (inline/debug).
+        No ARM11 o scan deve custar poucos segundos (não explica tela preta
+        longa no firmware 20:03, que não tinha `ebb868c` mas tinha o scanner
+        antigo ~1,15 s no host). `shim/shim.bin` 15.008 bytes, SHA-256
+        `F54F16077541B16E322C65ACDCE70CB17543EE88C57FECD41D48FFEA4011A3E3`.
+      - **29/12 — diagnóstico de boot + shim (`boot_debug.txt`/`ir_debug.txt`)**:
+        - `source/arm11/open_agb_firm.c`: `ShimBootDiag` preenchido em
+          `setupRfuShimScanned` (fonte do shim 0/1/2/3, handler, ciclos/ms do
+          scan via PMU `__getCcnt`, `count/dropped/pendingHits/cap/retried/v3/
+          thumbCls/armCls/mallocFail`, config `wirelessShim/linkChannel/
+          irDebugLog/colorProfile`) e gravado em `boot_debug.txt` (512 B) quando
+          `irDebugLog=true`.
+        - Novo protocolo de diagnóstico (`include/shim_diag.h`,
+          `LINK_CMD_SHIM_DIAG=0x12`, `LINK_INFO_FLAG_SHIM_DIAG` no byte 5 da
+          resposta `LINK_CMD_INFO`): o ARM11 anuncia o flag só com
+          `irDebugLog=true`; o shim (`rfu_net_diag_tick`, chamado só em
+          `shim_sio_site`/trap) envia `ShimDiag` (37 u32 = 148 B: último
+          trap/LR/SPSR/imm, SIO, comstate/fila/devids RFU, `ready/sent/recv/
+          sErr/pErr/link.seq/retries/reReads/ticks/diagSent`) a cada ~0,5 s.
+          `LinkChannel` guarda `diag`/`diagValid`; `OafLinkDiag`/`writeIrDebugLog`
+          imprimem `shim.v=...`, `shim.rfu ...` e `shim.net ...` no
+          `ir_debug.txt`. Com `irDebugLog=false` (padrão) não há flag, tráfego
+          nem custo extra. SioState ganhou `lastTrapLr/lastTrapSpsr/lastTrapImm`.
+        - **Rede fora de IRQ comum (invariante do Goal)**: `rfu_update()` não
+          chama mais `rfu_net_poll()`; `rfu_frame_update()` (roda em
+          `shim_sio_update_time` dentro de IRQ) só marca `host.bcast_pending` e
+          `rfu_flush_deferred()` envia o broadcast no próximo trap;
+          `shim_sio_irq_handler` no tick chama `sioPostAccess(false)` (sem poll);
+          `sioPostAccess(true)` (trap) faz flush + `rfu_update(0)` +
+          `rfu_net_poll()` (throttle ~2 ms). Elimina `link7Transfer` bloqueante
+          em VBlank/Timer/Serial IRQ (fonte potencial de perda de
+          `VCOUNT==160` em `waitVBlanks`).
+        - Testes: `shim/test/run_host_test.sh` (inclui snapshot de diag no
+          `test_host.c`), `tools/link_test` `test-rfu` (flag INFO + SHIM_DIAG
+          válido/magic errado/tamanho errado) e `test-ir` passam; emulador
+          completo verde: `6/6`, `5/5`, `linkwireless_demo 1/1` (host
+          sent=71/recv=157), `linkwireless_ir 1/1` (host 59/121, cliente
+          125/55, `dropped=0/send_err=0/i2c_errors=0`), **novo
+          `test_shim_diag.py 1/1`** (`seq=5 traps=15261 lr=03000230
+          spsr=6000001F imm=80 rfu.com=2 net.sent=66 recv=145`; cliente sem
+          flag com `valid=0`), ARM7TDMI hazards, `irq_trap_lr`. `virtual_link.py`
+          ganhou `set_info_flags()`/`diag()` e `oaf_link_sim.c`
+          `simSetInfoFlags/simDiagValid/simDiagCopy`.
+      - **Firmware atual (HEAD + diagnóstico)**: `open_agb_firm.firm`
+        **161.792 bytes (29/12 08:11:53)**, SHA-256
+        `E182DFC205CCDA0103EE1B7C7C908A04C85F13A84C7D29B95055F8FF04FE6319`;
+        `shim/shim.bin` 15.008 bytes (SHA acima), embutido em `0x20A18`
+        (`blobSize=15008`, corpo idêntico). Inclui `ebb868c` (scanner rápido),
+        `869d7f4` (LR_irq em trap de ISR) e os diagnósticos acima; o firmware
+        20:03 no SD **não** tinha `869d7f4` nem `ebb868c`.
+      - **Próximo teste físico (pedir ao usuário)**: backup do firm atual no SD
+        → copiar este `open_agb_firm.firm`; `config.ini` com
+        `[advanced] wirelessShim=true` e `irDebugLog=true`; (a) Emerald/FireRed
+        com wirelessShim=true: confirmar se inicia e enviar `boot_debug.txt`
+        (fonte do shim, `scanMs`, `count`, `v3/thumbCls`, `mallocFail`); (b)
+        `LinkWireless_demo` nos dois 3DS: host `L` → `Listening...`, cliente
+        `R` → `Searching...`/lista; se travar, esperar ~5 s e copiar
+        `ir_debug.txt` dos dois (contém `frame`, `link.frames`, `shim.v/traps/
+        lr/spsr/imm`, `shim.rfu.comstate`, `shim.net`). Comparar com
+        `irDebugLog=false` (jogar) e `cave_probe` quando possível.
       - **Probe de cave FCRAM (`tools/probe/cave_probe/cave_probe.gba`,
         56.332 bytes, commit `090720f`)**: testa escrita/leitura de 32/16/8
         bits em `0x09F60000`, `0x09F70000`, `0x09F80000`, `0x09FFFF00` e

@@ -54,11 +54,15 @@
 #define LINK_INFO_MAGIC       "OAFL"  // First 4 bytes of the LINK_CMD_INFO response.
 
 // Commands.
-#define LINK_CMD_INFO         (0x01u) // Returns magic[4], version, 3 reserved bytes. Resets seq tracking.
+#define LINK_CMD_INFO         (0x01u) // Returns magic[4], version, flags, 2 reserved bytes. Resets seq tracking.
 #define LINK_CMD_ECHO         (0x02u) // Returns the request payload.
 #define LINK_CMD_STATS        (0x03u) // Returns 5 u32: frames, crcErrors, timeouts, aborts, glitches.
 #define LINK_CMD_RFU_SEND     (0x10u) // RFU1 packet send: [dst_lo, dst_hi, len, data[len]]. Empty response.
 #define LINK_CMD_RFU_POLL     (0x11u) // RFU1 packet receive: response [src_lo, src_hi, len, data[len]] or empty.
+#define LINK_CMD_SHIM_DIAG    (0x12u) // Shim diagnostic snapshot (ShimDiag payload). Empty response.
+
+// LINK_CMD_INFO response reserved byte 5 flags.
+#define LINK_INFO_FLAG_SHIM_DIAG (1u << 0) // Shims may push periodic diagnostic snapshots.
 
 // RFU over the link channel (see link_rfu.h): the payloads of RFU packets are
 // the network packets of the wireless adapter model (max 104 bytes).

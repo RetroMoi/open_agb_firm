@@ -38,18 +38,23 @@
 // Command-boundary polls drain the whole (16-entry) LinkRfu queue so a search
 // period without SIO accesses still sees every queued broadcast.
 #define RFU_NET_MAX_PER_CMD     16u
+// Diagnostic snapshot cadence when enabled by the ARM11 via LINK_CMD_INFO.
+#define RFU_NET_DIAG_INTERVAL   8388608u // 0.5 s at 16.78 MHz
 
 typedef struct
 {
 	Link7 link;
 	u32   retry_after;    // Tick time (u32 cycles) before probing again.
 	u32   next_poll;      // Tick time of the next poll.
+	u32   next_diag;      // Tick time of the next diagnostic snapshot.
+	u32   diag_sent;      // Diagnostic snapshots acknowledged by the ARM11.
 	u32   sent;
 	u32   received;
 	u32   send_errors;
 	u32   poll_errors;
 	u8    ready;          // INFO handshake done.
-	u8    pad[3];
+	u8    diag_enabled;   // ARM11 advertised LINK_INFO_FLAG_SHIM_DIAG.
+	u8    pad[2];
 	u8    tx[LINK_RFU_MAX_PKT + 4u];
 	u8    rx[LINK_MAX_PAYLOAD];
 } RfuNetState;
@@ -58,6 +63,7 @@ typedef struct
 
 // Must fit between the state and the shim stack (see shim_config.h).
 typedef char rfu_net_state_fits[(SHIM_NET_STATE_OFFSET + sizeof(RfuNetState) <= SHIM_STATE_SIZE) ? 1 : -1];
+typedef char shim_diag_fits[(sizeof(ShimDiag) <= LINK_MAX_PAYLOAD) ? 1 : -1];
 
 // Lazy handshake with the ARM11 side. Returns false when the channel is
 // unavailable or in backoff.
@@ -72,10 +78,13 @@ static bool netReady(RfuNetState *const net, const u32 now)
 		if(res != LINK7_OK || outLen < 8u ||
 		   memcmp(net->rx, LINK_INFO_MAGIC, 4) != 0 || net->rx[4] != LINK_PROTO_VERSION)
 		{
+			net->ready = 0;
+			net->diag_enabled = 0;
 			net->retry_after = now + RFU_NET_RETRY_INTERVAL;
 			return false;
 		}
 		net->ready = 1;
+		net->diag_enabled = (net->rx[5] & LINK_INFO_FLAG_SHIM_DIAG) ? 1u : 0u;
 	}
 	return true;
 }
@@ -114,6 +123,7 @@ void rfu_net_send(u16 client_id, const void *buf, unsigned len)
 		if(res == LINK7_NO_ANSWER)
 		{
 			net->ready = 0;
+			net->diag_enabled = 0;
 			net->retry_after = now + RFU_NET_RETRY_INTERVAL;
 		}
 	}
@@ -131,6 +141,7 @@ static void pollNetwork(RfuNetState *const net, const u32 now, const unsigned ma
 		if(res == LINK7_NO_ANSWER)
 		{
 			net->ready = 0;
+			net->diag_enabled = 0;
 			net->retry_after = now + RFU_NET_RETRY_INTERVAL;
 			net->poll_errors++;
 			return;
@@ -175,4 +186,52 @@ void rfu_net_poll_cmd(void)
 	const u32 now = shim_get_ticks();
 	net->next_poll = now + RFU_NET_POLL_INTERVAL;
 	pollNetwork(net, now, RFU_NET_MAX_PER_CMD);
+}
+
+// Sends a ShimDiag snapshot to the ARM11 when diagnostics are enabled
+// (irDebugLog=true -> LINK_INFO_FLAG_SHIM_DIAG). Called from trap context only
+// so the extra link frame never runs in an IRQ and is disabled by default.
+void rfu_net_diag_tick(void)
+{
+	RfuNetState *const net = NET;
+	if(!net->ready || !net->diag_enabled) return;
+
+	const u32 now = shim_get_ticks();
+	if((s32)(now - net->next_diag) < 0) return;
+	net->next_diag = now + RFU_NET_DIAG_INTERVAL;
+
+	ShimDiag d;
+	memset(&d, 0, sizeof(d));
+	d.magic = SHIM_DIAG_MAGIC;
+	d.seq = net->diag_sent + 1u;
+	shim_sio_get_diag(&d);
+	rfu_get_diag(&d);
+	d.netFlags = SHIM_DIAG_NET_READY |
+	             (net->diag_enabled ? SHIM_DIAG_NET_DIAG_ENABLED : 0u);
+	d.netSent = net->sent;
+	d.netReceived = net->received;
+	d.netSendErrors = net->send_errors;
+	d.netPollErrors = net->poll_errors;
+	d.netLinkSeq = net->link.seq;
+	d.netLinkRetries = net->link.retries;
+	d.netLinkReReads = net->link.reReads;
+	d.netNowTicks = now;
+	d.netRetryAfter = net->retry_after;
+	d.netNextPoll = net->next_poll;
+	d.diagSent = net->diag_sent + 1u;
+
+	u8 outLen = 0;
+	const Link7Result res = link7Transfer(&net->link, LINK_CMD_SHIM_DIAG,
+	                                      (const u8*)&d, (u8)sizeof(d),
+	                                      net->rx, &outLen);
+	if(res == LINK7_OK)
+	{
+		net->diag_sent++;
+	}
+	else if(res == LINK7_NO_ANSWER)
+	{
+		net->ready = 0;
+		net->diag_enabled = 0;
+		net->retry_after = now + RFU_NET_RETRY_INTERVAL;
+	}
 }

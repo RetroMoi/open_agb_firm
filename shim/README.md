@@ -36,7 +36,8 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
     (56 B no total, com padding para manter `sp` alinhado a 8 B para a chamada
     AAPCS a `shimIrqC()`) e restaura `sp_irq` exatamente; retorno 0 encaminha
     para o dispatcher da BIOS (`0x128`), 1 engole o tick. O handler C também
-    entrega IF7 one-shot e mantém o relógio/rede RFU vivos em IRQs normais.
+    entrega IF7 one-shot e mantém o relógio RFU vivo em IRQs normais, mas
+    **não faz rede em IRQ** (ver modelo RFU abaixo).
 - **Modelo SIO virtual** (`source/sio_model.c`):
   - Shadow de `SIODATA32` (0x120), `SIOCNT` (0x128), `SIODATA8` (0x12A),
     `RCNT` (0x134); reads/writes word/half/byte.
@@ -67,12 +68,24 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   backoff de 0,5 s sem canal). `rfu_process_command()` chama
   `rfu_net_poll_cmd()` no início (ignora o throttle e drena até 16 pacotes da
   fila, para comandos como `0x1D` enxergarem broadcasts recebidos durante
-  esperas sem acesso a SIO). O handler de IRQ comum só atualiza o relógio do
-  modelo (`shim_sio_update_time()`); **não faz poll de rede em IRQ** porque o
-  `link7Transfer` bloqueante atrasava o loop principal do GBA e fazia
-  `waitVBlanks()` (que amostra `VCOUNT == 160` exato) perder o VBlank por
-  dezenas de segundos. O poll periódico continua em `sioPostAccess()` (trap) e
-  no caminho de tick/WAITEVENT.
+  esperas sem acesso a SIO). **Nenhuma operação de rede/bloqueante roda em
+  IRQ comum**: `shim_sio_irq_handler()` só atualiza o relógio e o caminho de
+  tick chama `sioPostAccess(false)`; `rfu_update()` não chama mais
+  `rfu_net_poll()`; `rfu_frame_update()` apenas marca `host.bcast_pending`, e
+  o broadcast é enviado por `rfu_flush_deferred()` no próximo trap. O poll
+  periódico e os envios só ocorrem em `sioPostAccess(true)` (trap, com throttle
+  de ~2 ms) e em `rfu_process_command()`/`rfu_net_poll_cmd()` (limite de
+  comandos). `link7Transfer` bloqueante em IRQ atrasava `waitVBlanks()`
+  (`VCOUNT == 160` exato) e violava o invariante de desempenho do Goal.
+- **Diagnóstico do shim** (`include/shim_diag.h`, `LINK_CMD_SHIM_DIAG=0x12`):
+  o estado do shim fica em EWRAM (invisível ao ARM11), então o ARM11 anuncia
+  `LINK_INFO_FLAG_SHIM_DIAG` no byte 5 da resposta `LINK_CMD_INFO` quando
+  `irDebugLog=true`. Só nesse modo o shim envia `ShimDiag` (37 u32: último
+  trap/LR/SPSR/imm, contadores SIO/RFU/rede/Link7, `comstate`, fila, devids,
+  etc.) a cada ~0,5 s via `rfu_net_diag_tick()`, apenas em contexto de trap.
+  O ARM11 guarda o último snapshot em `LinkChannel.diag` e `writeIrDebugLog()`
+  o imprime nas linhas `shim.v=`, `shim.rfu` e `shim.net` do `ir_debug.txt`.
+  Com `irDebugLog=false` (padrão) o flag é 0 e não há custo/tráfego extra.
 - **Estado mutável**: tudo em EWRAM, base `0x0203E000` (6 KiB de estado:
   `SioState` em `+0x000`, `RfuState` em `+0x100`), inicializado
   preguiçosamente pelo magic `"SHIM"` (re-inicializa se algum
@@ -93,7 +106,7 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   travamento pós-conexão no 3DS real quando o jogo fica em `VBlankIntrWait`
   com a sessão ativa). O blob não tem `.data`/`.bss` (o Makefile falha se
   aparecer algum).
-- **Cave**: blob em `0x09F00000` (máx 0x8000 bytes; atual ~13 KiB), tabela
+- **Cave**: blob em `0x09F00000` (máx 0x8000 bytes; atual ~15 KiB), tabela
   de sites em `0x09F08000`. O firmware gera **v3 (class-indexed)**: header
   `SITE` version=3, countThumb, countArm; `u16 thumbOrig[128]` em `+0x10` e
   `u32 armOrig[countArm]` em `+0x110`. Cada instrução original única vira uma
@@ -142,7 +155,7 @@ wsl -d Ubuntu -u root -- bash /mnt/c/Users/santa/open_agb_firm/shim/test/run_hos
   Desempenho/temporização do IR físico (colisões, ruído, latência I2C real)
   só podem ser avaliados em dois 3DS reais.
 - `rfu_net_poll_cmd()` é chamado no início dos comandos RFU e o poll periódico
-  em `sioPostAccess()` (traps) e no caminho de tick/WAITEVENT; o handler de
-  IRQ comum só atualiza o relógio. Jogos que nunca acessam SIO/RFU não geram
-  tráfego de rede (só o probe inicial de INFO, com backoff de 0,5 s se o
-  canal não responder).
+  em `sioPostAccess(true)` (somente traps); o handler de IRQ comum só atualiza
+  o relógio e adia broadcasts/rede para o próximo trap. Jogos que nunca acessam
+  SIO/RFU não geram tráfego de rede (só o probe inicial de INFO, com backoff de
+  0,5 s se o canal não responder).

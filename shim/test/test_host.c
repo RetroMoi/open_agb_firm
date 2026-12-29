@@ -819,6 +819,16 @@ static void testV3Table(void)
 	g_regs[14] = (u32)(uintptr_t)insnMem + 4u;
 	shim_sio_site(0x80u, g_regs, 0x00u);
 	CHECK(*siodata32State == 0x13572468u);
+
+	// Diagnostic snapshot: last trap info and SIO/RFU state are exposed.
+	ShimDiag d;
+	memset(&d, 0, sizeof(d));
+	shim_sio_get_diag(&d);
+	rfu_get_diag(&d);
+	CHECK(d.trapCount >= 5u);
+	CHECK(d.lastTrapLr == (u32)(uintptr_t)insnMem + 4u);
+	CHECK(d.lastTrapSpsr == 0x00u && d.lastTrapImm == 0x80u);
+	CHECK(d.siodata32 == 0x13572468u);
 }
 
 int main(void)

@@ -53,6 +53,7 @@ static volatile u16 g_pressed = 0;
 static volatile bool g_stop = false;
 static volatile bool g_running = false;
 static volatile u32 g_core1Loops = 0;
+static bool g_diagEnabled = false;
 
 // Transport TX hook: called from core 1 when the GBA sends an RFU packet.
 // Enqueues into the IR transport TX queue (non-blocking); the RFU protocol
@@ -96,6 +97,7 @@ static void linkCore1Main(void)
 	// Core 1 has its own cycle counter.
 	__setPmnc(PM_CCNT_RST | PM_CCNT_NODIV | PM_EN);
 	linkChannelInit(ch, FRAME_TIMEOUT, &g_rfu);
+	linkChannelSetInfoFlags(ch, g_diagEnabled ? LINK_INFO_FLAG_SHIM_DIAG : 0u);
 	(void)rfuIrInit(&g_ir, &rfuIrFirmwareHw, NULL, g_rfu.id, irDeliver, NULL);
 
 	while(!g_stop)
@@ -136,12 +138,13 @@ static void linkCore1Main(void)
 	// Returning puts core 1 back in standby.
 }
 
-void OAF_linkInit(const u16 inputSelect)
+void OAF_linkInit(const u16 inputSelect, const bool diagEnabled)
 {
 	g_inputSelect = inputSelect;
 	g_pressed     = 0;
 	g_stop        = false;
 	g_running     = true;
+	g_diagEnabled = diagEnabled;
 	linkRfuInit(&g_rfu, OAF_linkRfuId(), OAF_linkRfuTransmit, NULL);
 	__systemBootCore1(linkCore1Main);
 }
@@ -186,6 +189,8 @@ void OAF_linkGetDiag(OafLinkDiag *const out)
 	out->irRxBadCrc      = g_ir.rxBadCrc;
 	out->irI2cErrors     = g_ir.i2cErrors;
 	out->irIrqCount      = g_ir.irqCount;
+	out->shimDiagValid   = g_channel.diagValid ? 1u : 0u;
+	out->shimDiag        = g_channel.diag;
 }
 
 void OAF_linkSetInputState(const u16 pressed)

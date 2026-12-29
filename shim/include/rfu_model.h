@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "shim_config.h"
+#include "shim_diag.h"
 
 bool rfu_is_waiting(void);
 void rfu_reset(void);
@@ -19,6 +20,8 @@ void rfu_frame_update(void);
 int  rfu_update(u32 cycles);
 void rfu_net_receive(const void *buf, unsigned len, u16 client_id);
 void rfu_net_disconnect(int client_id);
+// Sends deferred host broadcast announcements (called from trap context only).
+void rfu_flush_deferred(void);
 
 // Platform hooks (implemented by the shim/trapper or the test harness).
 void rfu_net_send(u16 client_id, const void *buf, unsigned len);
@@ -26,3 +29,6 @@ void rfu_net_poll(void);
 // Force a network poll ignoring the periodic throttle (used at RFU command
 // boundaries, e.g. broadcast fetch after a search wait with no SIO accesses).
 void rfu_net_poll_cmd(void);
+
+// Fills the RFU state part of a diagnostic snapshot.
+void rfu_get_diag(ShimDiag *d);
