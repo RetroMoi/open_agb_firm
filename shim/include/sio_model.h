@@ -18,6 +18,11 @@
 //   spsr:  caller CPSR saved by the SWI exception (bit 5 = Thumb).
 void shim_sio_site(uint32_t imm, uint32_t *frame, uint32_t spsr);
 
+// Lazy-init the shim state if EWRAM was cleared (RegisterRamReset) and advance
+// the VCOUNT clock. Used by cable SWI traps before dispatching.
+void shim_sio_ensure_init(void);
+void shim_sio_update_time(void);
+
 // Raw shadow accessors used by rfu_model.c (no side effects).
 uint16_t shim_sio_hw_get_siocnt(void);
 void     shim_sio_hw_set_siocnt(uint16_t val);

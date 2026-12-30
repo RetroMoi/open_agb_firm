@@ -12,7 +12,7 @@ CFLAGS  := $(ARCH) -std=c99 -O2 -Wall -Wextra -Wno-missing-field-initializers \
            -Iinclude -I../include
 ASFLAGS := $(ARCH) -g -x assembler-with-cpp
 LDFLAGS := -nostdlib -Wl,-T,shim.ld -Wl,--gc-sections -Wl,-Map,shim.map
-SRCS    := source/shim_main.c source/sio_model.c source/rfu_model.c source/rfu_net.c source/shim_libc.c
+SRCS    := source/shim_main.c source/sio_model.c source/rfu_model.c source/rfu_net.c source/link_cable.c source/shim_libc.c
 OBJS    := $(patsubst source/%.c,build/%.o,$(SRCS)) build/link7.o build/shim_entry.o
 
 .PHONY: all clean

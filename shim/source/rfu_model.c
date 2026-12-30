@@ -140,7 +140,10 @@ typedef struct
 {
 	u32 prev_data;
 	u32 comstate, cnt, state;
-	u32 buf[255];
+	// RFU STWI commands carry at most 28 parameter words (rfu cmd 0x24/0x25)
+	// and responses at most 1+16 words; 32 words (was 255) is ample and frees
+	// ~900 bytes for the link-cable state.
+	u32 buf[32];
 	u8  cmd, plen;
 	u32 timeout_cycles, resp_timeout;
 	u32 late_cycles;
@@ -201,8 +204,10 @@ typedef struct
 
 #define D ((RfuDiagState*)(SHIM_STATE_BASE + SHIM_DIAG_STATE_OFFSET))
 
-// RfuState/RfuNetState/RfuDiagState must not overlap each other or the stack.
-typedef char rfu_state_fits[(SHIM_RFU_STATE_OFFSET + sizeof(RfuState) <= SHIM_NET_STATE_OFFSET) ? 1 : -1];
+// RfuState/RfuNetState/RfuDiagState/CableState must not overlap each other or
+// the stack. RfuState comes before the cable state (link_cable.c).
+typedef char rfu_state_fits[(SHIM_RFU_STATE_OFFSET + sizeof(RfuState) <= SHIM_CABLE_STATE_OFFSET &&
+                             SHIM_CABLE_STATE_OFFSET <= SHIM_NET_STATE_OFFSET) ? 1 : -1];
 typedef char rfu_diag_state_fits[(SHIM_DIAG_STATE_OFFSET + sizeof(RfuDiagState) <= SHIM_STATE_SIZE) ? 1 : -1];
 
 #define rfu_prev_data      (S->prev_data)

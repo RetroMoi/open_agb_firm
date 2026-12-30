@@ -41,6 +41,7 @@ extern "C" {
 #define OAF_WIFI_ERR_BOOT    4u
 #define OAF_WIFI_ERR_WMI     5u
 #define OAF_WIFI_ERR_STATION 6u
+#define OAF_WIFI_ERR_LOCAL   7u // local-link spike left the firmware unusable
 
 typedef struct OafWifiDiag
 {
@@ -111,6 +112,19 @@ typedef struct OafWifiDiag
 	u32 udpRxErrors;
 	u32 queueDropped;
 	u32 polls;
+
+	// AR6014 local-link spike (wifiLocalProbe; 0 = not run).
+	u32 localMode;
+	u32 localIbssRc;
+	u32 localIbssEvents;
+	u32 localIbssCmdErrors;
+	u32 localApRc;
+	u32 localApVariant;
+	u32 localApEvents;
+	u32 localApCmdErrors;
+	u32 localP2pRc;
+	u32 localP2pCmdErrors;
+	u32 localFwAsserted;
 } OafWifiDiag;
 
 // Prepares the Wi-Fi transport on core 0 (after LGY_prepareGbaMode, before

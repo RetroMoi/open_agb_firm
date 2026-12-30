@@ -167,6 +167,23 @@ firmware (`source/arm11/open_agb_firm.c`) quando o ROM tem o descritor
   padded ≤ 16 MiB (cave em `0x09F00000` precisa ficar fora do ROM), máx
   4096 sites (cave comporta ~126k).
 
+## Virtual link cable (Gen‑3 Pokémon)
+
+- `source/link_cable.c` implementa o porte dos hooks `LinkMain1` do
+  GBARunner3 no ARM7 nativo: traps SWI `0x60` (DisableSerial), `0x61`
+  (EnableSerial), `0x62` (LinkMain1) e `0x63` (GetMultiplayerId, com tail-call
+  para a função RFU do jogo quando `*gWirelessCommType == 1` em Emerald/FRLG).
+  O handler retorna ao LR do chamador (`frame[13]`) porque substitui a função
+  inteira, não uma instrução.
+- Estado separado do RFU: `SHIM_CABLE_STATE_OFFSET=0x1180`
+  (`0x0203F180..0x0203F428`, `0x2A8` bytes); `RfuState` tem `0x1078` bytes
+  (`0x0203E100..0x0203F178`; `rfu_buf[32]`, filas de 16 peers/pacotes
+  preservadas) e a rede/diag continuam em `0x1500`/`0x1700`. A rede compartilha `shim_net_send/poll_cmd`
+  e o envelope `CABL` (16–56 B) sobre `LINK_CMD_RFU_SEND/POLL`; o id do nó
+  local chega no `LINK_CMD_INFO` (bytes 6–7, `LINK_INFO_FLAG_LOCAL_ID`).
+- Testes: `test/test_cable.c` (host, dois processos, layouts transposto e
+  linear, perda 1/7) e `tools/emu/test_link_cable.py` (dois GBA virtuais).
+
 ## Build e testes
 
 ```powershell

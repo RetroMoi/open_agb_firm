@@ -39,8 +39,36 @@ typedef int32_t  s32;
 #define SHIM_STACK_TOP        (SHIM_STACK_BASE + SHIM_STACK_SIZE) // 0x02040000
 #define SHIM_STATE_MAGIC      0x4D494853u // "SHIM"
 #define SHIM_RFU_STATE_OFFSET 0x00000100u // RfuState starts here (SioState at base).
+#define SHIM_CABLE_STATE_OFFSET 0x00001180u // Link-cable virtual link state (link_cable.c; RfuState ends at 0x1178).
 #define SHIM_NET_STATE_OFFSET 0x00001500u // RfuNetState (link channel network transport).
 #define SHIM_DIAG_STATE_OFFSET 0x00001700u // RfuDiagState (handshake counters/events).
+
+// Link-cable SWI traps (imm8 0x60..0x6F; BIOS SWIs are 0x00..0x33, SIO site
+// traps use 0x80..0xFF). Patched at the entry of the game's link functions.
+#define SHIM_SWI_CABLE_BASE    0x60u
+#define SHIM_SWI_CABLE_DISABLE 0x60u // DisableSerial()
+#define SHIM_SWI_CABLE_ENABLE  0x61u // EnableSerial()
+#define SHIM_SWI_CABLE_LINK    0x62u // LinkMain1()
+#define SHIM_SWI_CABLE_MPID    0x63u // GetMultiplayerId()
+
+// Fixed slot in the last 256 bytes of the shim cave (blob is ~18 KiB, the cave
+// is 32 KiB): filled by the ARM11 when it installs the link-cable hooks.
+#define SHIM_CABLE_CFG_ADDR   (SHIM_CAVE_BASE + SHIM_BLOB_MAX - 0x100u)
+#define SHIM_CABLE_CFG_MAGIC  0x4C424143u // "CABL"
+#define SHIM_CABLE_CFG_VERSION 1u
+#define SHIM_CABLE_FLAG_ENABLED   (1u << 0)
+#define SHIM_CABLE_FLAG_TRANSPOSED (1u << 1) // FireRed/LeafGreen etc. (not RS)
+
+typedef struct
+{
+	u32 magic;
+	u32 version;
+	u32 flags;
+	u32 gLinkAddr;            // GBA address of the game's link.c gLink struct.
+	u32 wirelessCommTypeAddr; // GBA address of gWirelessCommType (0 if none).
+	u32 rfuGetMultiplayerIdAddr; // GBA Thumb address of the game's RFU function.
+	u32 cableLo, cableHi;     // ROM offset range of the patched link functions.
+} ShimCableConfig;
 
 #define SHIM_MAGIC            0x5346414Fu // "OAFS"
 #define SHIM_VERSION          1u

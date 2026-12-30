@@ -27,6 +27,7 @@
 #include "arm11/drivers/wifi/sdio.h"
 #include "arm11/drivers/wifi/ar6014.h"
 #include "arm11/drivers/wifi/wifi_station.h"
+#include "arm11/drivers/wifi/wifi_local.h"
 
 // Core 1 millisecond clock from the MPCore private timer: 134,055,928 Hz / 134
 // = 1,000,417 Hz, treated as ~1000 ticks/ms (0.04% error, irrelevant for
@@ -39,6 +40,7 @@ static WifiFw g_fw;
 static Ar6014 g_chip;
 static WifiStation g_station;
 static WifiRfu g_wifiRfu;
+static WifiLocalProbeResult g_localProbe;
 
 static bool g_prepared;
 static bool g_transportActive;
@@ -83,6 +85,7 @@ static void wifiResetState(void)
 	memset(&g_station, 0, sizeof(g_station));
 	memset(&g_chip, 0, sizeof(g_chip));
 	memset(&g_wifiRfu, 0, sizeof(g_wifiRfu));
+	memset(&g_localProbe, 0, sizeof(g_localProbe));
 	g_prepared = false;
 	g_transportActive = false;
 	g_errorStage = OAF_WIFI_ERR_NONE;
@@ -177,6 +180,19 @@ bool OAF_wifiPrepare(void)
 		WIFI_deinit();
 		setError(OAF_WIFI_ERR_WMI, msg);
 		return false;
+	}
+
+	// Timeboxed AR6014 local-link spike: opt-in via wifiLocalProbe; logs what
+	// the NWM Type4 firmware accepts before the normal station join.
+	if(cfg->wifiLocalProbe != WIFI_LOCAL_PROBE_OFF)
+	{
+		wifiLocalRunProbe(&g_chip, cfg->wifiLocalProbe, &g_localProbe);
+		if(g_chip.fwAsserted)
+		{
+			WIFI_deinit();
+			setError(OAF_WIFI_ERR_LOCAL, "wifiLocalProbe: firmware asserted");
+			return false;
+		}
 	}
 
 	if(!wifiStationConnect(&g_station, &g_chip, cfg->wifiSsid, password, RFU_UDP_PORT,
@@ -338,4 +354,16 @@ void OAF_wifiGetDiag(OafWifiDiag *const out)
 	out->udpRxErrors = u->rxErrors;
 	out->queueDropped = g_wifiRfu.rxDropped;
 	out->polls = g_wifiRfu.polls;
+
+	out->localMode = g_localProbe.mode;
+	out->localIbssRc = g_localProbe.ibssRc;
+	out->localIbssEvents = g_localProbe.ibssEvents;
+	out->localIbssCmdErrors = g_localProbe.ibssCmdErrors;
+	out->localApRc = g_localProbe.apRc;
+	out->localApVariant = g_localProbe.apVariant;
+	out->localApEvents = g_localProbe.apEvents;
+	out->localApCmdErrors = g_localProbe.apCmdErrors;
+	out->localP2pRc = g_localProbe.p2pRc;
+	out->localP2pCmdErrors = g_localProbe.p2pCmdErrors;
+	out->localFwAsserted = g_localProbe.fwAsserted;
 }

@@ -63,6 +63,7 @@
 
 // LINK_CMD_INFO response reserved byte 5 flags.
 #define LINK_INFO_FLAG_SHIM_DIAG (1u << 0) // Shims may push periodic diagnostic snapshots.
+#define LINK_INFO_FLAG_LOCAL_ID  (1u << 1) // bytes 6-7 carry the ARM11 link node id (LE u16).
 
 // RFU over the link channel (see link_rfu.h): the payloads of RFU packets are
 // the network packets of the wireless adapter model (max 104 bytes).

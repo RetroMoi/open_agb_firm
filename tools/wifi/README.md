@@ -55,6 +55,7 @@ wifiSsid=NomeDoAP24GHz
 wifiPassword=senhaWPA2
 wifiSecurity=auto
 wifiFirmwareType=auto
+wifiLocalProbe=off
 irDebugLog=true
 ```
 
@@ -75,6 +76,16 @@ irDebugLog=true
   `ir_debug.txt` (linhas `wifi transport`, `wifi.st`, `wifi.net`, `wifi.udp`)
   mostram estágio/erro do AR6014, clock SDIO, contadores da estação, DHCP/IP,
   WPA2 e do transporte RFU/UDP.
+- **Spike local (IBSS/softAP/P2P):** `wifiLocalProbe=off|ibss|softap|p2p|all`
+  (padrão `off`). Roda depois do `ar6014WmiStart()` e antes da estação conectar,
+  com firmware Type4 (`main_type4.bin`). O resultado sai no `boot_debug.txt`
+  na linha `wifi.local mode=... ibss rc=... ev=... err=... ap rc=... v=... ev=...
+  err=... p2p rc=... err=... assert=...`: `rc=1` evento de conexão/start,
+  `rc=2` `WMI_CMDERROR` (recusado), `rc=3` sem erro e sem evento em 3 s
+  (para softAP, conferir com scanner de celular se `OAF-3DS-LINK` apareceu),
+  `rc=4` assert/erro, `rc=5` sem crédito HTC. `ap v=04` é `ADHOC_CREATOR`,
+  `v=10` é `AP_NETWORK`. A sonda é só diagnóstico; o transporte Wi‑Fi de dados
+  continua sendo a estação W4 (`wirelessTransport=wifi`).
 
 ## Extrair o firmware Wi-Fi da NWM (W1)
 

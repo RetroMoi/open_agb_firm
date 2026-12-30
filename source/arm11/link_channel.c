@@ -83,6 +83,12 @@ static void handleRequest(LinkChannel *const ch)
 			payload[4] = LINK_PROTO_VERSION;
 			memset(&payload[5], 0, 3);
 			payload[5] = ch->infoFlags;
+			if(ch->rfu != NULL && ch->rfu->id != 0)
+			{
+				payload[5] |= LINK_INFO_FLAG_LOCAL_ID;
+				payload[6] = (uint8_t)(ch->rfu->id & 0xFFu);
+				payload[7] = (uint8_t)(ch->rfu->id >> 8);
+			}
 			outLen = 8;
 			break;
 		case LINK_CMD_SHIM_DIAG:

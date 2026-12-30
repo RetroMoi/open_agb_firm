@@ -47,6 +47,7 @@
 #include "shim_blob.h"
 #include "shim_config.h"
 #include "arm11/scan_sio.h"
+#include "arm11/link_cable.h"
 
 
 static KHandle g_frameReadyEvent = 0;
@@ -172,6 +173,9 @@ typedef struct
 	u32 loadCycles, patchCycles, scanCycles, prepareCycles;
 	u32 count, dropped, pendingHits, cap, retried;
 	u32 v3, thumbCls, armCls, mallocFail;
+	u32 cable;         // 1 = virtual link cable hooks installed.
+	u32 cableFp;       // 2 = Emerald/FRLG fingerprints, 1 = RS fingerprints.
+	u32 cableLo, cableHi;
 } ShimBootDiag;
 
 // Generic path (wirelessShim=true): runs the C SIO scanner on the loaded ROM,
@@ -624,6 +628,15 @@ Result oafInitAndRun(void)
 			const u32 patchEnd = __getCcnt();
 			bootDiag.patchCycles = patchEnd - loadEnd;
 
+			// Virtual link cable: locate the Pokémon Gen-3 link functions on the
+			// pristine ROM (before the SIO scanner patches instructions) and apply
+			// the SWI hooks once the shim blob is in the cave.
+			LinkCableHooks cableHooks;
+			bool cableLocated = false;
+			memset(&cableHooks, 0, sizeof(cableHooks));
+			if(g_oafConfig.wirelessShim)
+				cableLocated = linkCableLocate((const u8*)LGY_ROM_LOC, romSize, &cableHooks);
+
 			// Probe 4: shim RFU (descritor OAFLRFU1 + tabela de sites) ou probe 3
 			// (descritor OAFLSWH1). Com wirelessShim=true, qualquer ROM e'
 			// varrida pelo scanner C (tabela v3/v2). O hook SWI via PXI e'
@@ -634,6 +647,14 @@ Result oafInitAndRun(void)
 			{
 				swiHookAddr = setupRfuShimScanned((const u8*)LGY_ROM_LOC, romSize, &bootDiag);
 				if(swiHookAddr != 0u) bootDiag.source = 2u;
+			}
+			if(swiHookAddr != 0u && cableLocated && bootDiag.source == 2u &&
+			   linkCableApply((u8*)LGY_ROM_LOC, romSize, &cableHooks))
+			{
+				bootDiag.cable = 1u;
+				bootDiag.cableFp = cableHooks.emeraldFrlg ? 2u : 1u;
+				bootDiag.cableLo = cableHooks.cableLo;
+				bootDiag.cableHi = cableHooks.cableHi;
 			}
 			if(swiHookAddr == 0u)
 			{
@@ -709,7 +730,9 @@ static void writeBootDebugLog(const ShimBootDiag *const bd)
 		"boot rom=%u wirelessShim=%u linkChannel=%u irDebugLog=%u colorProfile=%u build=%u cpuMhz=%u\n"
 		"shim source=%u handler=%08X cycles load=%u patch=%u scan=%u prepare=%u ms load=%u patch=%u scan=%u prepare=%u\n"
 		"scan count=%u dropped=%u pendingHits=%u cap=%u retried=%u v3=%u thumbCls=%u armCls=%u mallocFail=%u\n"
-		"wifi transport=%u prepared=%u active=%u err=%u '%s' fw=%u ar.st=%u arErr=%u busErr=%u st=%u stErr=%u ip=%08X sdclk=%02X sdCErr=%u sdDErr=%u sdTO=%u\n",
+		"wifi transport=%u prepared=%u active=%u err=%u '%s' fw=%u ar.st=%u arErr=%u busErr=%u st=%u stErr=%u ip=%08X sdclk=%02X sdCErr=%u sdDErr=%u sdTO=%u\n"
+		"wifi.local mode=%u ibss rc=%u ev=%u err=%u ap rc=%u v=%02X ev=%u err=%u p2p rc=%u err=%u assert=%u\n"
+		"cable=%u fp=%u lo=%08X hi=%08X\n",
 		(unsigned)bd->romSize, (unsigned)g_oafConfig.wirelessShim,
 		(unsigned)g_oafConfig.linkChannel, (unsigned)g_oafConfig.irDebugLog,
 		(unsigned)(g_oafConfig.linkChannel ? 0u : g_oafConfig.colorProfile),
@@ -726,7 +749,14 @@ static void writeBootDebugLog(const ShimBootDiag *const bd)
 		(unsigned)wd.fwMainSize, (unsigned)wd.arStage, (unsigned)wd.arLastError,
 		(unsigned)wd.arBusErrors, (unsigned)wd.stStage, (unsigned)wd.stLastError,
 		(unsigned)wd.ip, (unsigned)wd.sdioClockDiv & 0xFFu,
-		(unsigned)wd.sdioCmdErrors, (unsigned)wd.sdioDataErrors, (unsigned)wd.sdioTimeouts);
+		(unsigned)wd.sdioCmdErrors, (unsigned)wd.sdioDataErrors, (unsigned)wd.sdioTimeouts,
+		(unsigned)wd.localMode, (unsigned)wd.localIbssRc, (unsigned)wd.localIbssEvents,
+		(unsigned)wd.localIbssCmdErrors, (unsigned)wd.localApRc,
+		(unsigned)wd.localApVariant, (unsigned)wd.localApEvents,
+		(unsigned)wd.localApCmdErrors, (unsigned)wd.localP2pRc,
+		(unsigned)wd.localP2pCmdErrors, (unsigned)wd.localFwAsserted,
+		(unsigned)bd->cable, (unsigned)bd->cableFp,
+		(unsigned)bd->cableLo, (unsigned)bd->cableHi);
 	if(n < sizeof(buf)) buf[n] = '\n'; // replace NUL; rest stays spaces
 	fsQuickWrite("boot_debug.txt", buf, sizeof(buf));
 }

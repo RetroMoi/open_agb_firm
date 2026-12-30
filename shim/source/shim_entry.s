@@ -99,8 +99,8 @@ shimSwiTrap:
 	mov  r0, r0, lsr #16
 	and  r0, r0, #0xFF
 .Lcheck:
-	cmp  r0, #0x80
-	bcs  .Ltrap
+	cmp  r0, #0x60
+	bcs  .Ltrap               @ 0x60..0x6F cable hooks, 0x80..0xFF SIO sites
 	pop  {r0, r1}             @ BIOS call: restore scratch pair
 	ldr  pc, .Lbios_swi       @ forward to BIOS SWI dispatcher (0x140)
 
@@ -162,7 +162,20 @@ shimSwiTrap:
 	str  r12, [sp, #48]
 	mov  r0, sp               @ arg0 = &frame (frame[0..12]=r0..r12, [13]=LR)
 	mrs  r1, spsr             @ arg1 = caller CPSR
-	bl   shimTrapC            @ C extracts the site index from LR/SPSR
+	bl   shimTrapC            @ C extracts the trap number from LR/SPSR
+	@ Tail call support (GetMultiplayerId -> game RFU function): a nonzero
+	@ return is a Thumb target that replaces the caller's return address.
+	@ The caller's LR is restored from frame[13], so the target's BX LR
+	@ returns directly to the code that called the patched function.
+	cmp  r0, #0
+	beq  .Ltrap_no_tail
+	str  r0, [sp, #56]        @ LR_svc slot = tail target
+	mrs  r1, spsr
+	tst  r0, #1
+	orrne r1, r1, #0x20       @ target is Thumb
+	biceq r1, r1, #0x20
+	msr  spsr_cxsf, r1
+.Ltrap_no_tail:
 	@ Restore caller r0..r12 and its LR bank, then return through LR_svc,
 	@ restoring sp_svc to its entry value.
 	mrs  r2, spsr

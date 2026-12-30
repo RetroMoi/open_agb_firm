@@ -18,6 +18,11 @@ import struct
 import subprocess
 import tempfile
 
+try:
+    from link_cable import locate_cable, patch_cable_image
+except ImportError:  # imported as tools.emu.shim_install
+    from .link_cable import locate_cable, patch_cable_image
+
 ROM_BASE = 0x08000000
 ROM_WINDOW_SIZE = 0x02000000  # 32 MiB GBA ROM window (FCRAM cave lives here)
 SHIM_CAVE_BASE = 0x09F00000
@@ -85,6 +90,9 @@ def build_install_image(rom_path: str, shim_bin_path: str = DEFAULT_SHIM_BIN,
     padded, rom_size = pad_rom(rom)
     if rom_size > SHIM_CAVE_BASE - ROM_BASE:
         raise ValueError('ROM too big for the cave at 0x09F00000')
+    # Locate the virtual link-cable hooks on the pristine padded ROM, before
+    # the SIO scanner patches instructions inside the same link functions.
+    cable = locate_cable(padded)
 
     with open(shim_bin_path, 'rb') as f:
         blob = f.read()
@@ -176,6 +184,11 @@ def build_install_image(rom_path: str, shim_bin_path: str = DEFAULT_SHIM_BIN,
         raise ValueError('site table does not fit in ROM window')
     image[tbl_off:tbl_off + len(table)] = table
 
+    # Virtual link cable hooks: applied after the SIO site patches so the SWI
+    # entries and LinkMain2 BL/GetSioMultiSi stubs win where they overlap.
+    cable_ok = False
+    if cable is not None:
+        cable_ok = patch_cable_image(image, cable)
     meta = {
         'rom_size': rom_size,
         'handler_addr': handler_addr,
@@ -186,11 +199,17 @@ def build_install_image(rom_path: str, shim_bin_path: str = DEFAULT_SHIM_BIN,
         'arm_classes': len(arm_orig),
         'blob_size': len(blob),
         'table_size': len(table),
+        'cable': cable_ok,
+        'cable_fp': ('EF' if cable['emeraldFrlg'] else 'RS') if cable_ok else None,
+        'cable_lo': cable['cableLo'] if cable_ok else 0,
+        'cable_hi': cable['cableHi'] if cable_ok else 0,
     }
     if verbose:
-        print('installed shim: %d thumb + %d arm sites, blob %d B, table %d B, handler 0x%08X' %
+        print('installed shim: %d thumb + %d arm sites, blob %d B, table %d B, handler 0x%08X%s' %
               (meta['count_thumb'], meta['count_arm'], meta['blob_size'],
-               meta['table_size'], meta['handler_addr']))
+               meta['table_size'], meta['handler_addr'],
+               (', cable %s %06X..%06X' % (meta['cable_fp'], meta['cable_lo'], meta['cable_hi']))
+               if cable_ok else ''))
     return bytes(image), meta
 
 

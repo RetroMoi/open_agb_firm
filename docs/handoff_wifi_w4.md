@@ -1,5 +1,10 @@
 # Handoff — open_agb_firm: Wireless Adapter via Wi‑Fi 2,4 GHz (estado em 2026‑12‑30)
 
+> **Atualização:** o trabalho seguinte está no branch `wireless-local-link` e
+> em `docs/handoff_wireless_local_link.md` (spike AR6014 IBSS/softAP/P2P +
+> virtual link cable Gen‑3 + testes de emulador). Este documento permanece
+> como referência da etapa W0–W4.
+
 Documento de passagem para outro agente. Consolida objetivo, arquitetura, estado
 real do código, evidências de teste, limitações e o próximo gate (físico).
 Idioma do projeto/usuário: **português (Brasil)**.

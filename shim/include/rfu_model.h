@@ -23,6 +23,12 @@ void rfu_net_disconnect(int client_id);
 // Sends deferred host broadcast announcements (called from trap context only).
 void rfu_flush_deferred(void);
 
+// Shared link-channel network helpers (rfu_net.c). `shim_net_send` and
+// `shim_net_poll_cmd` are also used by the virtual link cable (link_cable.c).
+void shim_net_send(u16 dst_node, const void *buf, unsigned len);
+u16  shim_net_local_id(void);
+void shim_net_poll_cmd(void);
+
 // Platform hooks (implemented by the shim/trapper or the test harness).
 void rfu_net_send(u16 client_id, const void *buf, unsigned len);
 void rfu_net_poll(void);

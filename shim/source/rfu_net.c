@@ -58,12 +58,21 @@ typedef struct
 	u32   received;
 	u32   send_errors;
 	u32   poll_errors;
+	u16   local_id;       // ARM11 link node id advertised in LINK_CMD_INFO.
 	u8    ready;          // INFO handshake done.
 	u8    diag_enabled;   // ARM11 advertised LINK_INFO_FLAG_SHIM_DIAG.
-	u8    pad[2];
 	u8    tx[LINK_RFU_MAX_PKT + 4u];
 	u8    rx[LINK_MAX_PAYLOAD];
 } RfuNetState;
+
+// Provided by link_cable.c (not linked into host tests that only test RFU).
+__attribute__((weak)) void cable_net_receive(const void *buf, unsigned len, u16 src)
+{
+	(void)buf; (void)len; (void)src;
+}
+__attribute__((weak)) void cable_frame_update(void)
+{
+}
 
 #define NET ((RfuNetState*)(SHIM_STATE_BASE + SHIM_NET_STATE_OFFSET))
 
@@ -91,11 +100,18 @@ static bool netReady(RfuNetState *const net, const u32 now)
 		}
 		net->ready = 1;
 		net->diag_enabled = (net->rx[5] & LINK_INFO_FLAG_SHIM_DIAG) ? 1u : 0u;
+		net->local_id = (net->rx[5] & LINK_INFO_FLAG_LOCAL_ID) ?
+			(u16)((u16)net->rx[6] | ((u16)net->rx[7] << 8)) : 0u;
 	}
 	return true;
 }
 
-void rfu_net_send(u16 client_id, const void *buf, unsigned len)
+u16 shim_net_local_id(void)
+{
+	return NET->local_id;
+}
+
+void shim_net_send(u16 dst_node, const void *buf, unsigned len)
 {
 	RfuNetState *const net = NET;
 	if(len == 0u || len > LINK_RFU_MAX_PKT)
@@ -111,8 +127,8 @@ void rfu_net_send(u16 client_id, const void *buf, unsigned len)
 		return;
 	}
 
-	net->tx[0] = (u8)(client_id & 0xFFu);
-	net->tx[1] = (u8)(client_id >> 8);
+	net->tx[0] = (u8)(dst_node & 0xFFu);
+	net->tx[1] = (u8)(dst_node >> 8);
 	net->tx[2] = (u8)len;
 	memcpy(&net->tx[3], buf, len);
 
@@ -173,8 +189,22 @@ static void pollNetwork(RfuNetState *const net, const u32 now, const unsigned ma
 			return;
 		}
 		net->received++;
+		cable_net_receive(&net->rx[3], plen, (u16)src);
 		rfu_net_receive(&net->rx[3], plen, (u16)src);
 	}
+}
+
+void shim_net_poll_cmd(void)
+{
+	RfuNetState *const net = NET;
+	const u32 now = shim_get_ticks();
+	net->next_poll = now + RFU_NET_POLL_INTERVAL;
+	pollNetwork(net, now, shim_sio_trap_from_irq() ? 1u : RFU_NET_MAX_PER_CMD);
+}
+
+void rfu_net_send(u16 client_id, const void *buf, unsigned len)
+{
+	shim_net_send(client_id, buf, len);
 }
 
 void rfu_net_poll(void)
@@ -188,10 +218,7 @@ void rfu_net_poll(void)
 
 void rfu_net_poll_cmd(void)
 {
-	RfuNetState *const net = NET;
-	const u32 now = shim_get_ticks();
-	net->next_poll = now + RFU_NET_POLL_INTERVAL;
-	pollNetwork(net, now, shim_sio_trap_from_irq() ? 1u : RFU_NET_MAX_PER_CMD);
+	shim_net_poll_cmd();
 }
 
 // Sends a ShimDiag snapshot to the ARM11 when diagnostics are enabled

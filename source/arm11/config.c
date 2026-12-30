@@ -53,6 +53,7 @@
                         "wifiPassword=\n"         \
                         "wifiSecurity=auto\n"     \
                         "wifiFirmwareType=auto\n" \
+                        "wifiLocalProbe=off\n"    \
                         "irDebugLog=false"
 
 
@@ -106,7 +107,8 @@ OafConfig g_oafConfig =
 	"",    // wifiSsid
 	"",    // wifiPassword
 	OAF_WIFI_SEC_AUTO, // wifiSecurity
-	0      // wifiFirmwareType (auto)
+	0,     // wifiFirmwareType (auto)
+	0      // wifiLocalProbe (off)
 };
 
 
@@ -311,6 +313,14 @@ static int cfgIniCallback(void *user, const char *section, const char *name, con
 			else if(strcmp(value, "4") == 0) config->wifiFirmwareType = 4;
 			else if(strcmp(value, "5") == 0) config->wifiFirmwareType = 5;
 			else config->wifiFirmwareType = 0;
+		}
+		if(strcmp(name, "wifiLocalProbe") == 0)
+		{
+			if(strcmp(value, "ibss") == 0) config->wifiLocalProbe = 1;
+			else if(strcmp(value, "softap") == 0) config->wifiLocalProbe = 2;
+			else if(strcmp(value, "p2p") == 0) config->wifiLocalProbe = 3;
+			else if(strcmp(value, "all") == 0) config->wifiLocalProbe = 4;
+			else config->wifiLocalProbe = 0;
 		}
 		if(strcmp(name, "defaultSave") == 0)
 		{

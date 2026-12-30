@@ -41,5 +41,6 @@ gcc -std=c99 -O2 -g -Wall -Wextra -Werror -Wno-unused-function \
 	../../libraries/libn3ds/source/arm11/drivers/wifi/wifi_net.c \
 	../../libraries/libn3ds/source/arm11/drivers/wifi/wifi_wpa.c \
 	../../libraries/libn3ds/source/arm11/drivers/wifi/wifi_station.c \
+	../../libraries/libn3ds/source/arm11/drivers/wifi/wifi_local.c \
 	-o test_station
 ./test_station

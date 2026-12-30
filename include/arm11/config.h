@@ -71,6 +71,7 @@ typedef struct
 	char wifiPassword[64]; // WPA2-PSK passphrase (8..63 bytes) or empty for open AP.
 	u8 wifiSecurity;      // 0 = auto (empty password = open), 1 = open, 2 = WPA2-PSK.
 	u8 wifiFirmwareType;  // 0 = auto (type4), 1/4/5 = main_typeN.bin from the SD dir.
+	u8 wifiLocalProbe;    // 0 off, 1 ibss, 2 softap, 3 p2p, 4 all (AR6014 spike, logs only).
 } OafConfig;
 
 #define OAF_WIRELESS_TRANSPORT_IR   0u

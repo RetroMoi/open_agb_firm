@@ -11,6 +11,7 @@
 #include "arm11/drivers/wifi/ar6014.h"
 #include "arm11/drivers/wifi/wifi_station.h"
 #include "arm11/drivers/wifi/wifi_crypto.h"
+#include "arm11/drivers/wifi/wifi_local.h"
 
 static unsigned g_failures = 0;
 #define CHECK(cond) do { \
@@ -63,6 +64,10 @@ typedef struct
 	uint32_t udpLastLen;
 	uint8_t udpLastSrcMac[6], udpLastDstMac[6];
 	uint8_t udpLastData[128];
+	// Local-mode probe (wifi_local.c): bits 0 IBSS, 1 softAP, 2 P2P accepted.
+	uint8_t probeAccept;
+	uint32_t apCount;
+	uint8_t apPayload[52];
 } FakeChip;
 
 static uint32_t rd32le(const uint8_t *p)
@@ -392,12 +397,43 @@ static void handleHtcFrame(FakeChip *f, const uint8_t *const msg, const uint32_t
 	(void)id;
 }
 
+static void postCmdError(FakeChip *f, const uint16_t cmd)
+{
+	uint8_t ev[8];
+	memset(ev, 0, sizeof(ev));
+	wr16le(ev, AR6014_WMI_CMDERROR_EVENT);
+	wr16le(ev + 2, cmd); // failing command id (first data field)
+	wr16le(ev + 4, 1);   // error code
+	postHtc(f, 1, 0, ev, sizeof(ev));
+}
+
+static void postConnectEvent(FakeChip *f)
+{
+	uint8_t ev[16];
+	memset(ev, 0, sizeof(ev));
+	wr16le(ev, AR6014_WMI_CONNECT_EVENT);
+	wr16le(ev + 2, 2437);
+	memcpy(ev + 4, g_apMac, 6);
+	postHtc(f, 1, 0, ev, sizeof(ev));
+}
+
 static void handleWmiCommand(FakeChip *f, const uint8_t *const p, const uint32_t plen)
 {
 	const uint16_t cmd = rd16le(p);
 	if(cmd < 32) f->cmdCount[cmd]++;
 	const uint8_t *const d = p + 2;
 	const uint32_t dl = plen - 2u;
+	if(cmd == AR6014_WMI_AP_CONFIG_COMMIT)
+	{
+		f->apCount++;
+		if(dl >= 52) memcpy(f->apPayload, d, 52);
+		// Bit 3: reject only the ADHOC_CREATOR (4) variant to exercise the
+		// AP_NETWORK (0x10) fallback.
+		if((f->probeAccept & 8u) && dl >= 1 && d[0] == 4u) postCmdError(f, cmd);
+		else if(f->probeAccept & 2u) postConnectEvent(f);
+		else postCmdError(f, cmd);
+		return;
+	}
 	if(cmd == AR6014_WMI_START_SCAN)
 	{
 		// BSSINFO event: id, NWM 16-byte header, beacon body (12) + SSID IE + RSN IE.
@@ -434,6 +470,20 @@ static void handleWmiCommand(FakeChip *f, const uint8_t *const p, const uint32_t
 	}
 	if(cmd == AR6014_WMI_CONNECT)
 	{
+		// Local-mode probes use ADHOC_CREATOR (4) and P2P (0x20); the
+		// station path uses INFRA (1).
+		if(dl >= 1 && d[0] == AR6014_NETTYPE_ADHOC_CREATOR)
+		{
+			if(f->probeAccept & 1u) postConnectEvent(f);
+			else postCmdError(f, cmd);
+			return;
+		}
+		if(dl >= 1 && d[0] == AR6014_NETTYPE_P2P)
+		{
+			if(f->probeAccept & 4u) postConnectEvent(f);
+			else postCmdError(f, cmd);
+			return;
+		}
 		// CONNECT_EVENT: id + channel(2) + bssid(6) + intervals/type (>=8 data)
 		uint8_t ev[16];
 		memset(ev, 0, sizeof(ev));
@@ -742,10 +792,96 @@ static void runStation(int protocol, const char *pass)
 	CHECK(memcmp(f->udpLastDstMac, (const uint8_t[6]){0xFF,0xFF,0xFF,0xFF,0xFF,0xFF}, 6) == 0);
 }
 
+static void bootFakeChip(FakeChip *const f, Ar6014 *const chip)
+{
+	memset(f, 0, sizeof(*f));
+	fillPattern(g_stubData, sizeof(g_stubData), 0x11);
+	fillPattern(g_stubCode, sizeof(g_stubCode), 0x22);
+	fillPattern(g_database, sizeof(g_database), 0x33);
+	fillPattern(g_main, sizeof(g_main), 0x44);
+	ar6014Init(chip, &g_bus, f);
+	CHECK(ar6014SetFirmware(chip, g_stubData, sizeof(g_stubData), g_stubCode,
+	                        sizeof(g_stubCode), g_database, sizeof(g_database),
+	                        g_main, sizeof(g_main)));
+	CHECK(ar6014Boot(chip));
+	CHECK(ar6014WmiStart(chip));
+}
+
+static void testLocalProbe(void)
+{
+	// Payload shape of the Type4 softAP start command.
+	uint8_t ap[52];
+	const uint8_t ssid[] = "OAF-3DS-LINK";
+	CHECK(wifiLocalBuildApCommit(ap, ssid, sizeof(ssid) - 1u, 2437u, 4u));
+	CHECK(ap[0] == 4u && ap[1] == 1u && ap[2] == 1u && ap[3] == 1u && ap[5] == 1u);
+	CHECK(ap[7] == sizeof(ssid) - 1u && memcmp(ap + 8, ssid, sizeof(ssid) - 1u) == 0);
+	CHECK(ap[40] == 0x85u && ap[41] == 0x09u); // 2437 MHz LE
+	CHECK(!wifiLocalBuildApCommit(ap, ssid, 33u, 2437u, 4u));
+	CHECK(!wifiLocalBuildApCommit(ap, ssid, 0u, 2437u, 4u));
+
+	FakeChip *const f = &g_chip;
+	Ar6014 chip;
+	WifiLocalProbeResult res;
+
+	// IBSS accepted.
+	bootFakeChip(f, &chip);
+	f->probeAccept = 1u;
+	wifiLocalRunProbe(&chip, WIFI_LOCAL_PROBE_IBSS, &res);
+	CHECK(res.ibssRc == WIFI_LOCAL_RC_OK && res.ibssConnectEvents == 1u);
+	CHECK(res.ibssCmdErrors == 0u && res.apRc == WIFI_LOCAL_RC_NOT_RUN);
+	CHECK(f->cmdCount[AR6014_WMI_CONNECT] == 1u);
+	CHECK(!res.fwAsserted);
+
+	// IBSS refused with WMI_CMDERROR -> REFUSED + command id recorded.
+	bootFakeChip(f, &chip);
+	f->probeAccept = 0u;
+	wifiLocalRunProbe(&chip, WIFI_LOCAL_PROBE_IBSS, &res);
+	CHECK(res.ibssRc == WIFI_LOCAL_RC_REFUSED);
+	CHECK(res.ibssCmdErrors == 1u && res.ibssLastCmdError == AR6014_WMI_CONNECT);
+
+	// SoftAP variant 4 (ADHOC_CREATOR) accepted.
+	bootFakeChip(f, &chip);
+	f->probeAccept = 2u;
+	wifiLocalRunProbe(&chip, WIFI_LOCAL_PROBE_SOFTAP, &res);
+	CHECK(res.apRc == WIFI_LOCAL_RC_OK && res.apVariant == 4u);
+	CHECK(res.apConnectEvents == 1u && res.apCmdErrors == 0u);
+	CHECK(f->apCount == 1u && f->apPayload[0] == 4u && f->apPayload[7] == sizeof(ssid) - 1u);
+	CHECK(memcmp(f->apPayload + 8, ssid, sizeof(ssid) - 1u) == 0);
+
+	// SoftAP variant 4 refused, 0x10 (AP_NETWORK) accepted on retry.
+	bootFakeChip(f, &chip);
+	f->probeAccept = 2u | 8u;
+	wifiLocalRunProbe(&chip, WIFI_LOCAL_PROBE_SOFTAP, &res);
+	CHECK(res.apRc == WIFI_LOCAL_RC_OK && res.apVariant == 0x10u);
+	CHECK(res.apCmdErrors == 1u && res.apConnectEvents == 1u);
+	CHECK(f->apCount == 2u && f->apPayload[0] == 0x10u);
+
+	// P2P rejected.
+	bootFakeChip(f, &chip);
+	f->probeAccept = 0u;
+	wifiLocalRunProbe(&chip, WIFI_LOCAL_PROBE_P2P, &res);
+	CHECK(res.p2pRc == WIFI_LOCAL_RC_REFUSED && res.p2pCmdErrors == 1u);
+	CHECK(res.p2pLastCmdError == AR6014_WMI_CONNECT);
+
+	// ALL runs IBSS, softAP and P2P.
+	bootFakeChip(f, &chip);
+	f->probeAccept = 3u; // IBSS + softAP accepted, P2P refused
+	wifiLocalRunProbe(&chip, WIFI_LOCAL_PROBE_ALL, &res);
+	CHECK(res.mode == WIFI_LOCAL_PROBE_ALL);
+	CHECK(res.ibssRc == WIFI_LOCAL_RC_OK && res.apRc == WIFI_LOCAL_RC_OK);
+	CHECK(res.p2pRc == WIFI_LOCAL_RC_REFUSED && res.p2pCmdErrors == 1u);
+
+	// OFF does nothing.
+	bootFakeChip(f, &chip);
+	wifiLocalRunProbe(&chip, WIFI_LOCAL_PROBE_OFF, &res);
+	CHECK(res.ibssRc == 0u && res.apRc == 0u && res.p2pRc == 0u);
+}
+
 int main(void)
 {
 	runStation(0, "");
 	runStation(1, g_pass);
+	testLocalProbe();
 	if(g_failures)
 	{
 		printf("%u FAILURE(S)\n", g_failures);

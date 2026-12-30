@@ -218,6 +218,17 @@ probe no hardware; alternativa: reduzir/realocar a área do shim.
   corrompidos por colisão recuperados pelo RFU, `dropped=0`, `send_err=0`,
   `tx_queue_overflow=0`, `i2c_errors=0`; `tx_frames`/`rx_delivered` provam que
   o tráfego passou pelo SLIP/CRC/FIFO/IRQ do `rfu_ir.c`.
+- `test_link_cable.py` + `link_cable_rom.s` — **virtual link cable** em dois
+  GBA virtuais completos com o `shim.bin` real, `liboaf_link.so` e
+  `VirtualMedium`: uma ROM Thumb mínima tem seis stubs patcheados por
+  `link_cable.patch_cable_image()` (mesmos SWIs `0x60..0x63`, BL do
+  `LinkMain2` e stub `GetSioMultiSi` do ARM11); valida o tail-call RFU do
+  `GetMultiplayerId` (`*gWirelessCommType==1`), a limpeza de `gLink` pelo
+  `EnableSerial`, `gLink[1]==4`/2 jogadores e ~85 rodadas de comandos nos dois
+  layouts de recepção (Emerald/FRLG linear e RS transposto, como no GBARunner3:
+  `rsRecvTransposed = !emeraldFrlg`). Roda em ~34 s.
+- `link_cable.py` — porte Python dos fingerprints/patches Gen‑3 (47 revisões)
+  usado pelo `shim_install.py` para instalar os hooks nas ROMs de teste.
 - `test_shim_diag.py` — valida o caminho de diagnóstico do firmware
   (`irDebugLog=true`): `VirtualLinkNode.set_info_flags(LINK_INFO_FLAG_SHIM_DIAG)`
   anuncia o flag na resposta `LINK_CMD_INFO`; o shim passa a enviar snapshots

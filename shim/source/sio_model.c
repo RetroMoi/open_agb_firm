@@ -14,6 +14,8 @@
 #include "sio_model.h"
 #include "rfu_model.h"
 
+__attribute__((weak)) void cable_frame_update(void) {}
+
 #define SIO_REG_BASE   0x04000120u
 #define RCNT_REG_ADDR  0x04000134u
 
@@ -135,6 +137,11 @@ static inline void sioEnsureInit(void)
 {
 	if (SIO->magic != SHIM_STATE_MAGIC)
 		shim_sio_reset_state();
+}
+
+void shim_sio_ensure_init(void)
+{
+	sioEnsureInit();
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +317,10 @@ void shim_sio_update_time(void)
 	SIO->ticks += cycles;
 
 	if (frames)
+	{
 		rfu_frame_update();
+		cable_frame_update();
+	}
 
 	if (rfu_update(cycles)) requestGameIrq();
 }

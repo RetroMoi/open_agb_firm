@@ -2093,3 +2093,38 @@ pelo canal KEYCNT e testes com jogos.
   que mudou (decisões, arquivos criados/editados, resultados, próximos passos) e
   relê-lo antes de responder/continuar.
 - Responder sempre em português (Brasil), conciso e técnico.
+
+## 8. 2026-12-30 — branch `wireless-local-link` (link cable virtual + spike AR6014)
+
+- Criado o branch `wireless-local-link` no fork `RetroMoi/open_agb_firm` a
+  partir de `wireless-adapter` (W0–W4 preservados). Documento consolidado
+  desta etapa: `docs/handoff_wireless_local_link.md`.
+- **Spike AR6014 (IBSS/softAP/P2P):** `wifi_local.[ch]` no submódulo
+  `libraries/libn3ds`; opção `wifiLocalProbe=off|ibss|softap|p2p|all` no
+  `[advanced]`; roda após `ar6014WmiStart`, grava `wifi.local ...` no
+  `boot_debug.txt`; teste host em `test_station.c` (payload AP commit 52 B,
+  IBSS/softAP/P2P aceitos/recusados, fallback AP `0x04`→`0x10`, ALL/OFF).
+  Achado documental: Type4 tem AP mode (WMI 0x4A–0x52) e UDS custom
+  (0x60–0x72); P2P não exposto; validação física pendente (não há blobs da
+  NWM no PC).
+- **Virtual link cable (porte de `LinkMain` do GBARunner3):**
+  `source/arm11/link_cable.c` localiza por fingerprints as seis funções
+  Gen‑3 (47 revisões) na ROM pristine e patcheia SWIs `0x60..0x63`,
+  `LinkMain2+0x3C` (BL+NOPs) e `GetSioMultiSi`; `shim/source/link_cable.c`
+  implementa o protocolo de rodadas no ARM7 (estado EWRAM em
+  `0x0203F180`, separado do RFU; envelope `CABL` de 16–56 B sobre o canal
+  RFU). `shim_entry.s` ganhou retorno ao LR do chamador e tail-call
+  (`GetMultiplayerId` → função RFU do jogo quando `*gWirelessCommType==1`);
+  `LINK_CMD_INFO` devolve o id do nó local (bytes 6–7 + flag bit1).
+  `rfu_buf` do RFU caiu de 255 para 32 palavras (filas de 16/16 mantidas).
+- **Testes:** `shim/test/test_cable.c` (dois processos, ambos os layouts,
+  perda 1/7) verde; `tools/emu/test_link_cable.py` (dois GBA virtuais com
+  `shim.bin` real + `liboaf_link.so` + `VirtualMedium`, ~85 rodadas) verde;
+  fingerprints batem em FireRed U V1.1 (`fp=EF`, `gLink=03003FB0`, RFU
+  `080FA540`), Emerald U, Ruby, Sapphire e LeafGreen locais; boot 120 frames
+  estável. Suíte completa W0–W4 + `test_link_cable` reexecutada sem
+  regressões.
+- **Pendências:** rodar `wifiLocalProbe=all` no 3DS com blobs NWM e link
+  cable/salas wireless em hardware real; se softAP for aceito, implementar
+  transporte local sem AP; `wifi_rfu`/`rfu_model` RFU continua com o gate
+  físico W5 e sem o "empty reply" do GBARunner3 v1.5.4.
