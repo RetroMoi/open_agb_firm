@@ -218,7 +218,21 @@ no shim nativo ARM7 do `open_agb_firm` (sem emulador).
 
 ## 4. Artefatos e hashes
 
-(preencher após build final e commits)
+Build release (`make clean && make -j NO_DEBUG=1`, WSL/devkitARM em
+2026-12-30) a partir do commit de código `29f7c67` (branch
+`wireless-local-link`; submodulo `libraries/libn3ds` em `a56271f`):
+
+| Artefato | Tamanho | SHA-256 |
+|---|---|---|
+| `open_agb_firm.firm` | 207.360 B | `D31BAC5D670015137A0E560D26188E90F8118E9BAABA3C540DF6DCA9DC55E419` |
+| `arm11/open_agb_firm11.bin` | 171.920 B | `F5F96780F5771DBC7E73D5F3D8366F1B7C7FE39ACF67885857CC442BABBD7C39` |
+| `arm9/open_agb_firm9.bin` | 34.600 B | `8660C256CABB601D8228DF7D6D6609DDD40C4A94D3CB13F24E58FE6550A4D7DF` |
+| `shim/shim.bin` | 22.132 B | `EC293BBE33D0E65B7941C67F7CCBC5D18E57224E3DBFBB187DDF567610D163A1` |
+
+O `shim_blob.h` embutido no ARM11 foi verificado com
+`check_firm_blob.py` (`embedded at 0x2a0f4`, `embedded matches shim.bin: True`).
+`shim/README.md`, `tools/wifi/README.md` e `tools/emu/README.md` foram
+atualizados com o spike, o link cable e os novos testes.
 
 ## 5. Validação física necessária (roteiro)
 
